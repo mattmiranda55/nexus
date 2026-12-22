@@ -1,149 +1,160 @@
 # Nexus
 
-A desktop companion for Laravel development. Point it at your Laravel projects and
-it gives you a graphical `php artisan tinker`, a live `laravel.log` viewer, and an
-inbox for the mail your apps send — all in one window, on macOS and Windows.
+A desktop companion for Laravel development. Point it at your Laravel apps, in
+**PHP, Rust or Go**, and get a graphical tinker, a live log viewer and an inbox
+for the mail they send. AI agents can read the same logs and mail over
+[MCP](#mcp-server).
 
-Built with [NativePHP](https://nativephp.com) (Electron), Laravel 13, Inertia +
-Vue 3, Tailwind 4 and CodeMirror 6.
+One native program for macOS, Windows and Linux, built with
+[Laravel for Rust](https://crates.io/crates/laravel-rust) and
+[Rune](https://github.com/anomalyco/rune).
 
-## What it does
+![Tinker with a query's result as a table](docs/tinker.png)
+
+![The log viewer](docs/logs.png)
+
+## What works where
+
+| | PHP | Rust | Go |
+| --- | --- | --- | --- |
+| Tinker | the project's own `php artisan tinker` | compiled against your app by Cargo | compiled against your app by `go build` |
+| Result as table and tree, SQL queries | ✓ | ✓ | ✓ |
+| Logs | ✓ | ✓ | ✓ |
+| Mail inbox | ✓ | ✓ | ✓ |
+| Connect to the mail server in one click | ✓ | – | – |
+
+Laravel for Rust and Laravel for Go have no tinker of their own, so Nexus
+provides one. They also have no SMTP mailer yet: their mail shows up once you
+give the app a mailer that sends over SMTP.
+
+## Features
 
 ### Tinker
 
-- **Run PHP inside any of your projects.** Code runs through that project's own
-  `php artisan tinker`, with its own `.env`, database and PHP version (Herd and
-  project-local PHP are preferred automatically).
-- **Structured results.** Collections and query results open as a sortable,
-  filterable table (with CSV/JSON export), nested data as a tree, and every SQL
-  query the snippet ran is listed — with likely N+1 queries flagged. The raw
-  tinker output is always one tab away.
-- **Run just a selection.** ⌘↵ / Ctrl+↵ runs the selected lines when there's a
-  selection, the whole buffer when there isn't.
-- **Timing.** The output shows how long your code took (Laravel's boot isn't
-  counted); hover for the whole run and peak memory.
-- **Never blocks the app.** Runs happen in a background process, so logs, mail
-  and settings stay responsive. A slow run can be stopped with the Stop button.
-- **Your buffer is kept.** Each project's editor contents are saved and come
-  back after a restart.
-- **Run history.** The last 100 runs per project, with status and duration.
-  Restoring one loads its code into the editor; nothing re-runs until you press ⌘↵.
-- **Logs from the run.** Anything a run wrote to `laravel.log` appears under its
-  output, with a "Show in Logs" link to see it in context.
+- Runs code inside your project, with its own `.env` and database. For PHP it
+  also picks the project's PHP version, Herd's included.
+- Shows lists of records as a table to sort, filter and export (CSV, JSON),
+  other values as a tree, and every SQL query, with likely N+1 queries flagged.
+  The raw output is one tab away.
+- ⌘↵ / Ctrl+Enter runs the selection, or everything when nothing is selected.
+- Keeps each project's code between restarts, and its last 100 runs.
+- Shows what a run wrote to the log.
+
+In Rust, end with an expression: `User::query().get().await?`. In Go, the last
+expression is the result: `model.Query[models.User]().Get(ctx)`. The first run
+compiles your app; later ones only compile the snippet.
 
 ### Logs
 
-- Live tail of the project's `laravel.log`, parsed into entries with level
-  filters, search, collapsed repeats and expandable stack traces.
-- Click a stack frame to open it in your editor (VS Code, PhpStorm, Cursor,
-  Sublime, VSCodium or TextMate).
-- Optional desktop notification when an error is logged.
-- "Empty log file" clears `laravel.log` for a clean reproduce-and-read cycle.
+- Follows the newest Laravel log, `laravel.log` or daily files, text or JSON.
+- Levels to filter by, search, repeats folded together, stack traces to expand.
+- Opens a stack frame in your editor: VS Code, VSCodium, Cursor, Zed, PhpStorm,
+  RustRover, GoLand, Sublime Text or TextMate.
+- Can notify you when an error is logged.
 
 ### Mail
 
-- **Uses the mail server you already run.** Nexus finds smtp4dev, Mailpit or
-  MailHog on your machine and shows their mail in its own inbox, so you never
-  need their web UIs. If several are running, pick one in Settings.
-- **One inbox for every project**, with each email tagged by the project that
-  sent it (matched by its `MAIL_FROM_ADDRESS`) and a filter by project.
-- **Wire projects up in one click.** The inbox shows which projects' `.env`
-  send mail to it, and a Connect button fixes the ones that don't.
-- **HTML, text and raw source views**, attachments listed, and a phone-width
-  preview for checking how a mailable looks on mobile.
-- **Desktop notifications** for new mail while Nexus isn't in front; clicking
-  one opens the message.
-- **No mail server?** Settings → Mail can download Mailpit for you (checksum
-  verified) and either start it with Nexus or start it at login — no admin
-  rights needed.
+- Shows the mail of the server you already run: smtp4dev, Mailpit or MailHog.
+- One inbox for every project, with a filter by project.
+- Text, HTML and source, attachments, and the real layout in your browser.
+- Shows which projects send mail there and connects the PHP ones that don't.
+- No mail server? **Settings → Mail** downloads Mailpit (checksum verified) and
+  starts it with Nexus or at login, without admin rights.
 
-## Getting started
+## MCP server
 
-**Prerequisites:** PHP 8.3+, Composer, Node 22+. On Windows, also
-[Git for Windows](https://git-scm.com/download/win) for the log viewer (see below).
+`nexus mcp:serve` lets an agent read your logs and mail over stdio. It works
+whether or not the window is open, and only reads: messages stay unread.
+
+| Tool | |
+| --- | --- |
+| `list_projects` | The projects in Nexus |
+| `list_log_files` | A project's log files, newest first |
+| `read_logs` | A project's newest entries, by level or text |
+| `list_emails` | The newest emails, by project or text |
+| `read_email` | One email as text, HTML or source |
+
+With Claude Code:
 
 ```bash
-npm run setup          # checks prerequisites, installs everything, migrates, builds
-composer native:dev    # opens the Nexus window (with the Vite dev server)
+claude mcp add nexus -- nexus mcp:serve
 ```
 
-Then click **+ Add Laravel project** and pick a project folder.
+Other clients take a command and arguments:
 
-`npm run setup` is safe to re-run at any time. It checks your PHP, Composer and
-Node versions, creates `.env`, installs Composer and npm dependencies, repairs a
-missing Electron binary, migrates both databases, and builds the frontend.
+```json
+{ "mcpServers": { "nexus": { "command": "nexus", "args": ["mcp:serve"] } } }
+```
 
-**On Windows, run `npm run setup:windows` instead.** It does the same, then
-finds Git Bash for the log viewer and adds Windows Defender exclusions for the
-project (one admin prompt), asking before each change. Both make a large
-difference on Windows; [WINDOWS_SETUP.txt](WINDOWS_SETUP.txt) explains why and
-how to do them by hand.
+Use the program's full path if `nexus` isn't on your `PATH`. On macOS that's
+`/Applications/Nexus.app/Contents/MacOS/nexus`.
 
-### Optional `.env` settings
+An agent sees everything in those logs and emails, and whatever it reads goes
+to the model it uses.
+
+## Install
+
+Version tags build installers for macOS (`.dmg`), Windows (setup `.exe`, `.zip`)
+and Linux (`.deb`, `.tar.gz`), published under
+[Releases](https://github.com/mattmiranda55/nexus/releases). They aren't signed,
+so macOS and Windows warn before opening them the first time.
+
+To build it yourself you need [Rust](https://rustup.rs), which picks the version
+in `rust-toolchain.toml`, and a C compiler (Xcode's command line tools, Visual
+Studio's C++ build tools, or `build-essential`).
+
+```bash
+cargo run --release
+```
+
+To run code in a project you also need its language's tools: PHP, Cargo or Go.
+
+Add projects with **+** in the sidebar, or from a terminal:
+
+```bash
+nexus projects:add path/to/project
+```
+
+### Environment variables
+
+All optional.
 
 | Variable | Purpose |
 | --- | --- |
-| `NEXUS_PHP_PATH` | PHP binary to run tinker with (also settable in Settings) |
-| `NEXUS_GIT_BASH_PATH` | Git Bash location on Windows, if not in `%ProgramFiles%\Git` |
-| `NEXUS_SMTP4DEV_URL` | Where to look for smtp4dev (default `http://127.0.0.1:5000`) |
-| `NEXUS_MAILPIT_PATH` | Use this Mailpit binary instead of downloading one |
-| `NEXUS_MAILPIT_HOST`, `_SMTP_PORT`, `_HTTP_PORT` | Where Nexus's own Mailpit listens (default `127.0.0.1`, 1025, 8025) |
+| `NEXUS_DATA_DIR` | Where Nexus keeps its database, logs and Mailpit |
+| `NEXUS_PHP_PATH` | PHP to use when a project doesn't bring its own (also in Settings) |
+| `NEXUS_SMTP4DEV_URL` | Where smtp4dev listens (default `http://127.0.0.1:5000`) |
+| `NEXUS_MAILPIT_PATH` | A Mailpit to run instead of downloading one |
+| `NEXUS_MAILPIT_HOST`, `NEXUS_MAILPIT_SMTP_PORT`, `NEXUS_MAILPIT_HTTP_PORT` | Where Nexus's own Mailpit listens (default `127.0.0.1`, 1025, 8025) |
+
+Without `NEXUS_DATA_DIR`, data lives in `~/Library/Application Support/Nexus`,
+`%LOCALAPPDATA%\Nexus` or `~/.local/share/nexus`.
 
 ## Development
 
 ```bash
-composer native:dev         # run the app
-composer native:dev:deps    # after bumping nativephp/desktop: reinstall Electron deps
-php artisan native:migrate  # apply new migrations to the database the app reads
-
-php artisan test            # PHPUnit
-npm test                    # vitest (resources/js/**/*.test.js)
-npm run build               # production frontend build
+cargo run
 ```
 
-Use **npm** for JavaScript and **Composer** for PHP — not bun or yarn.
-NativePHP's Electron installer only supports npm.
+```bash
+cargo test
+```
 
-[CLAUDE.md](CLAUDE.md) is the detailed developer guide: architecture, the tinker
-pipeline, how mail detection works, and the rules below in full.
+```bash
+cargo clippy --all-targets -- -D warnings
+```
 
-### Things that will bite you
+[CLAUDE.md](CLAUDE.md) explains the architecture and the rules a change has to
+follow. CI runs the checks on macOS, Windows and Linux, and builds the
+installers on `master` and version tags.
 
-- **Two databases.** The running app reads `database/nativephp.sqlite`; a plain
-  `php artisan migrate` writes `database/database.sqlite`. Apply new migrations
-  with `php artisan native:migrate` (setup does both).
-- **Don't `php artisan config:cache` in dev.** It bakes in "not running in
-  NativePHP" and the app silently switches to the wrong database.
-- **One request at a time.** NativePHP serves the app with PHP's built-in
-  server, and on Windows that means a single worker. Anything slow belongs in a
-  NativePHP `ChildProcess` (tinker runs, the log tail and the mail watcher
-  already are), and network checks need short timeouts.
-- **Windows is the primary target.** Development happens on macOS, but every
-  change has to work on Windows: no POSIX-only tools, separator-agnostic paths,
-  and remember npm/composer are batch shims there.
-- **Don't run `composer update` without `--no-scripts`** for routine bumps;
-  its post-update hook can overwrite NativePHP's config and service provider.
-- **No `env()` outside `config/`.** Packaged builds cache config, after which
-  `env()` returns null. Nexus's own settings live in `config/nexus.php`.
+The window and the backend meet in
+[rune-laravel](https://github.com/mattmiranda55/rune-laravel), a small library
+for using Laravel for Rust from a Rune app.
 
-### Branches
+Laravel for Rust and Rune are both young (0.x), so their versions are pinned.
 
-`master` is a deliberately focused version of the app. Larger features — a ⌘K
-command palette, a Workbench (routes, models, migrations, database browser), a
-snippet library and a `dump()` receiver — live on the `future-features` branch
-and will come back once the core is solid.
+## License
 
-### History
-
-Nexus started as a Wails (Go + Svelte) app. Roughly where the old Go methods
-ended up:
-
-| Original (Go / Wails) | Now (Laravel / Vue) |
-| --- | --- |
-| `GetProjects` / `AddProject` / `RemoveProject` | `ProjectController`, `app/Models/Project.php` |
-| `GetSettings` / `UpdateSettings` | `SettingsController`, `app/Models/Setting.php` |
-| `SelectDirectory` (native picker) | `ProjectController::store()` → NativePHP `Dialog` |
-| `RunTinker` + output parsing | `TinkerController` → `TinkerExecutor` → `TinkerRunner`, `TinkerOutputParser` |
-| `resolvePHPBinary` (Herd fallback chain) | `app/Services/PhpBinaryResolver.php` |
-| `StartLogTail` / `StopLogTail` | `LogController` → a NativePHP `ChildProcess` (`LogTailCommand`) |
-| Svelte UI | `resources/js/Pages/Console.vue` + `resources/js/Components/*` |
+[MIT](LICENSE). The bundled [Paper Mono](https://github.com/paper-design/paper-mono)
+font is under the [SIL Open Font License](resources/fonts/paper-mono/OFL.txt).

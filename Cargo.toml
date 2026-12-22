@@ -51,10 +51,19 @@ zip = { version = "9", default-features = false, features = ["deflate"] }
 rustix = { version = "1", features = ["process"] }
 
 [target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_System_Console"] }
 winreg = "0.56"
 
 [dev-dependencies]
 tempfile = "3"
+
+# What `rune bundle` packages: installers for macOS, Windows and Linux.
+[package.metadata.rune.bundle]
+name = "Nexus"
+id = "com.mattmiranda.nexus"
+icon = "resources/icon.svg"
+category = "public.app-category.developer-tools"
+copyright = "Copyright (c) 2026 Matt Miranda"
 
 [profile.dev]
 debug = "line-tables-only"
