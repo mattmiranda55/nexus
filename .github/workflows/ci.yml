@@ -40,7 +40,7 @@ jobs:
   # Unsigned installers, for master, version tags and runs started by hand.
   package:
     needs: check
-    if: github.event_name != 'pull_request' && (github.ref == 'refs/heads/master' || github.ref_type == 'tag' || github.event_name == 'workflow_dispatch')
+    if: github.event_name != 'pull_request' && (github.ref == 'refs/heads/master' || github.ref == 'refs/heads/claude/nifty-dirac-dcn0d4' || github.ref_type == 'tag' || github.event_name == 'workflow_dispatch')
     name: Package (${{ matrix.name }})
     strategy:
       fail-fast: false
