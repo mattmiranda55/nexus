@@ -9,5 +9,9 @@ fn main() -> ExitCode {
         !argument.starts_with('-') || ["--help", "-h", "--version", "-V"].contains(&&*argument)
     });
 
-    if command { app::create().run() } else { app::ui::run() }
+    if command {
+        app::create().run()
+    } else {
+        app::ui::run()
+    }
 }

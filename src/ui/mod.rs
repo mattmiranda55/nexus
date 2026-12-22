@@ -10,6 +10,8 @@ mod mail;
 mod notify;
 mod settings;
 mod sidebar;
+#[cfg(test)]
+mod tests;
 mod theme;
 mod tinker;
 
@@ -20,7 +22,9 @@ use std::time::Duration;
 
 use rune::{AppSpec, Chrome, Cx, El, FileDialogOptions, KeyEvent, PointerPress, Tx};
 use rune_kit::shell::{self, PaneState, SplitView, Toolbar};
-use rune_kit::{Button, ButtonVariant, IconButton, IconButtonVariant, Kit, SegmentedControl, glyphs};
+use rune_kit::{
+    Button, ButtonVariant, IconButton, IconButtonVariant, Kit, SegmentedControl, glyphs,
+};
 use rune_laravel::{Backend, Bridge};
 
 use crate::models::{Project, Setting};
@@ -127,10 +131,14 @@ fn window(app: App) -> rune::App<App> {
         })
 }
 
+type Scene = (&'static str, fn(&mut App));
+
 /// States to look at with `--snap picture.png --scene name`.
-const SCENES: &[(&str, fn(&mut App))] = &[
+const SCENES: &[Scene] = &[
     ("tinker", |s| s.tab = Tab::Tinker),
     ("run", |s| s.run_code(None)),
+    ("tree", |s| s.run_for(tinker::View::Tree)),
+    ("sql", |s| s.run_for(tinker::View::Sql)),
     ("logs", |s| s.tab = Tab::Logs),
     ("mail", |s| s.place = Place::Mail),
     ("settings", App::open_settings),
@@ -211,11 +219,15 @@ impl App {
             return;
         }
         self.settings.active_project_id = Some(id);
-        self.bridge.latest("projects.activate", projects::activate(Some(id)), |s, saved| {
-            if let Err(error) = saved {
-                s.fail("The project wasn't remembered", error);
-            }
-        });
+        self.bridge.latest(
+            "projects.activate",
+            projects::activate(Some(id)),
+            |s, saved| {
+                if let Err(error) = saved {
+                    s.fail("The project wasn't remembered", error);
+                }
+            },
+        );
         self.open_project();
     }
 
@@ -294,11 +306,12 @@ impl App {
     /// Saves the settings as they are now.
     fn store_settings(&mut self) {
         let settings = self.settings.clone();
-        self.bridge.latest("settings", settings.store(), |s, saved| {
-            if let Err(error) = saved {
-                s.fail("The settings weren't saved", error);
-            }
-        });
+        self.bridge
+            .latest("settings", settings.store(), |s, saved| {
+                if let Err(error) = saved {
+                    s.fail("The settings weren't saved", error);
+                }
+            });
     }
 }
 
@@ -345,7 +358,11 @@ fn view(s: &App, cx: &mut Cx<App>) -> El {
         },
     };
     let body = SplitView::new(main)
-        .sidebar(&s.sidebar, |s: &mut App| &mut s.sidebar, sidebar::view(s, &k, &mut layer))
+        .sidebar(
+            &s.sidebar,
+            |s: &mut App| &mut s.sidebar,
+            sidebar::view(s, &k, &mut layer),
+        )
         .toolbar(toolbar(s, &k, &mut layer))
         .titlebar_inset(cx.titlebar_inset())
         .main_min_width(420.0)
@@ -386,15 +403,23 @@ fn toolbar(s: &App, k: &Kit, layer: &mut Vec<El>) -> Toolbar {
     let beside = s.settings.side_by_side;
     toolbar
         .trailing(
-            IconButton::new(if beside { &icons::BELOW } else { &icons::BESIDE })
-                .variant(IconButtonVariant::GhostMuted)
-                .label(if beside { "Put the result below" } else { "Put the result beside" })
-                .on_press(|s: &mut App| {
-                    s.settings.side_by_side = !s.settings.side_by_side;
-                    s.store_settings();
-                })
-                .build(k)
-                .key("layout"),
+            IconButton::new(if beside {
+                &icons::BELOW
+            } else {
+                &icons::BESIDE
+            })
+            .variant(IconButtonVariant::GhostMuted)
+            .label(if beside {
+                "Put the result below"
+            } else {
+                "Put the result beside"
+            })
+            .on_press(|s: &mut App| {
+                s.settings.side_by_side = !s.settings.side_by_side;
+                s.store_settings();
+            })
+            .build(k)
+            .key("layout"),
         )
         .trailing(
             IconButton::new(&glyphs::CLOCK)
@@ -429,7 +454,9 @@ fn dialog(s: &App, k: &Kit, layer: &mut Vec<El>) {
         Some(Dialog::History) => history::view(s, k, layer),
         Some(Dialog::RemoveProject(id)) => {
             let id = *id;
-            let name = s.project(id).map_or("this project", |project| &project.name);
+            let name = s
+                .project(id)
+                .map_or("this project", |project| &project.name);
             notify::confirm(
                 k,
                 layer,

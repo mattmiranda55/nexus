@@ -10,7 +10,7 @@ use std::sync::LazyLock;
 
 use regex::Regex;
 
-use super::{Output, RUN_LIMIT, Stage, compiled_output, process};
+use super::{Output, RUN_LIMIT, Stage, compiled_output, error_text, process};
 use crate::services::tools;
 
 const REWRITER: &str = include_str!("../../../resources/tinker/rewrite.go");
@@ -39,7 +39,7 @@ pub(super) async fn run(
         directory: laravel::config().app.storage_path("tinker").join("go"),
     };
     let built = match snippet.build(false).await {
-        Err(output) if output.raw.contains(NO_VALUE) => snippet.build(true).await,
+        Err(error) if error.contains(NO_VALUE) => snippet.build(true).await,
         built => built,
     };
 
@@ -51,7 +51,10 @@ pub(super) async fn run(
                 Err(error) => Output::failed(error),
             }
         }
-        Err(output) => output,
+        Err(raw) => Output {
+            raw,
+            envelope: None,
+        },
     }
 }
 
@@ -64,18 +67,14 @@ struct Snippet<'a> {
 
 impl Snippet<'_> {
     /// Compiles the snippet and returns the program.
-    async fn build(&self, no_value: bool) -> Result<PathBuf, Output> {
-        let failed = |message: String| Output {
-            raw: message,
-            envelope: None,
-        };
+    async fn build(&self, no_value: bool) -> Result<PathBuf, String> {
         let module =
-            module(self.project).ok_or_else(|| failed("go.mod doesn't name a module".into()))?;
+            module(self.project).ok_or_else(|| "go.mod doesn't name a module".to_owned())?;
         let file = |name: &str| self.directory.join(name);
         std::fs::create_dir_all(&self.directory)
             .and_then(|()| std::fs::write(file("rewrite.go"), REWRITER))
             .and_then(|()| std::fs::write(file("runner.txt"), RUNNER))
-            .map_err(Output::failed)?;
+            .map_err(error_text)?;
 
         let rewritten = process(&self.go, self.project)
             .arg("run")
@@ -86,23 +85,21 @@ impl Snippet<'_> {
             .input(self.code)
             .run()
             .await
-            .map_err(Output::failed)?;
+            .map_err(error_text)?;
         if !rewritten.ok {
-            return Err(failed(
-                rewritten
-                    .stderr
-                    .trim_end()
-                    .trim_end_matches("exit status 1")
-                    .trim_end()
-                    .to_owned(),
-            ));
+            return Err(rewritten
+                .stderr
+                .trim_end()
+                .trim_end_matches("exit status 1")
+                .trim_end()
+                .to_owned());
         }
 
         let source = self.project.join(PACKAGE).join("main.go");
         let overlay = serde_json::json!({ "Replace": { source.to_string_lossy(): file("main.txt").to_string_lossy() } });
         std::fs::write(file("main.txt"), &rewritten.stdout)
             .and_then(|()| std::fs::write(file("overlay.json"), overlay.to_string()))
-            .map_err(Output::failed)?;
+            .map_err(error_text)?;
 
         let program = file(&format!("tinker{}", std::env::consts::EXE_SUFFIX));
         let built = process(&self.go, self.project)
@@ -113,9 +110,9 @@ impl Snippet<'_> {
             .arg(format!("./{PACKAGE}"))
             .run()
             .await
-            .map_err(Output::failed)?;
+            .map_err(error_text)?;
         if !built.ok {
-            return Err(failed(errors(&built.stderr)));
+            return Err(errors(&built.stderr));
         }
 
         Ok(program)

@@ -17,7 +17,7 @@ use syn::spanned::Spanned;
 use syn::{Block, Stmt};
 use toml_edit::{DocumentMut, Item, Table, value};
 
-use super::{Output, RUN_LIMIT, Stage, compiled_output, process};
+use super::{Output, RUN_LIMIT, Stage, compiled_output, error_text, process};
 use crate::services::process::Failure;
 use crate::services::tools;
 
@@ -38,7 +38,10 @@ pub(super) async fn run(
                 Err(error) => Output::failed(error),
             }
         }
-        Err(output) => output,
+        Err(raw) => Output {
+            raw,
+            envelope: None,
+        },
     }
 }
 
@@ -46,21 +49,21 @@ async fn build(
     project: &Path,
     code: &str,
     progress: &(impl Fn(Stage) + Send + Sync),
-) -> Result<PathBuf, Output> {
+) -> Result<PathBuf, String> {
     let cargo = tools::find("cargo")
-        .ok_or_else(|| Output::failed("Couldn't find cargo. Install Rust from https://rustup.rs to run code in a Rust project."))?;
-    let metadata = metadata(&cargo, project).await.map_err(Output::failed)?;
+        .ok_or_else(|| error_text("Couldn't find cargo. Install Rust from https://rustup.rs to run code in a Rust project."))?;
+    let metadata = metadata(&cargo, project).await.map_err(error_text)?;
     let app = metadata
         .packages
         .iter()
         .find(|package| same_file(&package.manifest_path, &project.join("Cargo.toml")))
-        .ok_or_else(|| Output::failed("Cargo doesn't list this folder as a package"))?;
+        .ok_or_else(|| error_text("Cargo doesn't list this folder as a package"))?;
 
     let scratch = scratch(project);
-    let files = Files::new(app, &metadata.workspace_root, code).map_err(Output::failed)?;
+    let files = Files::new(app, &metadata.workspace_root, code).map_err(error_text)?;
     files
         .write(&scratch, &metadata.workspace_root)
-        .map_err(Output::failed)?;
+        .map_err(error_text)?;
 
     progress(Stage::Building("Compiling".into()));
     let done = process(&cargo, project)
@@ -71,12 +74,9 @@ async fn build(
         .on_stderr(progress_lines(progress))
         .run()
         .await
-        .map_err(Output::failed)?;
+        .map_err(error_text)?;
     if !done.ok {
-        return Err(Output {
-            raw: errors(&done.stderr),
-            envelope: None,
-        });
+        return Err(errors(&done.stderr));
     }
 
     Ok(metadata

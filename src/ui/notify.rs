@@ -32,8 +32,14 @@ impl App {
         self.next_notice += 1;
         let id = self.next_notice;
         // The same failure on every retry shouldn't pile up...
-        self.notices.retain(|notice| notice.title != title || notice.text != text);
-        self.notices.push(Notice { id, failed, title: title.to_owned(), text });
+        self.notices
+            .retain(|notice| notice.title != title || notice.text != text);
+        self.notices.push(Notice {
+            id,
+            failed,
+            title: title.to_owned(),
+            text,
+        });
         let wait = async { tokio::time::sleep(SHOWN_FOR).await };
         self.bridge.call(wait, move |s, ()| s.dismiss(id));
     }
@@ -50,7 +56,11 @@ pub fn view(s: &App, k: &Kit) -> Option<El> {
 
     let region = s.notices.iter().fold(ToastRegion::new(), |region, notice| {
         let id = notice.id;
-        let glyph = if notice.failed { &glyphs::WARNING } else { &glyphs::CIRCLE_CHECK };
+        let glyph = if notice.failed {
+            &glyphs::WARNING
+        } else {
+            &glyphs::CIRCLE_CHECK
+        };
         region.toast(
             Toast::new(format!("notice-{id}"), notice.title.clone())
                 .description(notice.text.clone())
@@ -97,7 +107,8 @@ impl App {
         // On Linux the first one waits for the session bus...
         self.bridge.call(
             async {
-                let _ = laravel::task::spawn_blocking(move || rune_notify::post(&notification)).await;
+                let _ =
+                    laravel::task::spawn_blocking(move || rune_notify::post(&notification)).await;
             },
             |_, ()| {},
         );

@@ -8,7 +8,7 @@ use rune::{El, GrowthSpec, ScrollSpec, TextEdit, Tx, col, icon, row, spacer, tex
 use rune_kit::shell::Toolbar;
 use rune_kit::{
     Badge, BadgeVariant, Button, ButtonVariant, CodeView, ControlSize, IconButton,
-    IconButtonVariant, Kit, ScrollBar, Markdown, Popover, SegmentedControl, Select, SelectOption,
+    IconButtonVariant, Kit, Markdown, Popover, ScrollBar, SegmentedControl, Select, SelectOption,
     Spinner, SplitAxis, SplitPane, TextInput, glyphs,
 };
 use rune_notify::Notification;
@@ -112,7 +112,9 @@ impl Mail {
     /// projects apart, and a wrong tag is worse than none.
     fn project_for(&self, address: &str) -> Option<i64> {
         let mut senders = self.links.iter().filter(|link| {
-            link.sender.as_deref().is_some_and(|sender| sender.eq_ignore_ascii_case(address))
+            link.sender
+                .as_deref()
+                .is_some_and(|sender| sender.eq_ignore_ascii_case(address))
         });
         let only = senders.next()?;
 
@@ -158,15 +160,16 @@ impl App {
     /// Looks for a mail server now, and again every few seconds.
     pub fn find_mail(&mut self) {
         self.mail.waiting = false;
-        self.bridge.latest("mail.find", mail::current(), |s, found| {
-            match found {
-                Ok(found) => s.found_mail(found),
-                Err(error) => tracing::error!(%error, "Looking for a mail server failed"),
-            }
-            s.mail.waiting = true;
-            let wait = async { tokio::time::sleep(LOOK_AGAIN).await };
-            s.bridge.latest("mail.find", wait, |s, ()| s.find_mail());
-        });
+        self.bridge
+            .latest("mail.find", mail::current(), |s, found| {
+                match found {
+                    Ok(found) => s.found_mail(found),
+                    Err(error) => tracing::error!(%error, "Looking for a mail server failed"),
+                }
+                s.mail.waiting = true;
+                let wait = async { tokio::time::sleep(LOOK_AGAIN).await };
+                s.bridge.latest("mail.find", wait, |s, ()| s.find_mail());
+            });
     }
 
     fn found_mail(&mut self, found: Found) {
@@ -199,14 +202,15 @@ impl App {
             return;
         };
         let list = async move { server.messages().await };
-        self.bridge.latest("mail.list", list, |s, messages| match messages {
-            Ok(messages) => {
-                let arrived = s.mail.receive(messages);
-                s.announce(&arrived);
-            }
-            // The next look for servers notices when this one has stopped...
-            Err(error) => tracing::warn!(%error, "The inbox didn't load"),
-        });
+        self.bridge
+            .latest("mail.list", list, |s, messages| match messages {
+                Ok(messages) => {
+                    let arrived = s.mail.receive(messages);
+                    s.announce(&arrived);
+                }
+                // The next look for servers notices when this one has stopped...
+                Err(error) => tracing::warn!(%error, "The inbox didn't load"),
+            });
     }
 
     fn announce(&self, arrived: &[Summary]) {
@@ -230,9 +234,17 @@ impl App {
         let Some(server) = self.mail.server().cloned() else {
             return;
         };
-        self.mail.opened =
-            Some(Opened { id: id.clone(), message: None, markdown: String::new() });
-        if let Some(summary) = self.mail.messages.iter_mut().find(|message| message.id == id) {
+        self.mail.opened = Some(Opened {
+            id: id.clone(),
+            message: None,
+            markdown: String::new(),
+        });
+        if let Some(summary) = self
+            .mail
+            .messages
+            .iter_mut()
+            .find(|message| message.id == id)
+        {
             summary.read = true;
         }
 
@@ -246,23 +258,38 @@ impl App {
                 Ok::<_, laravel::Error>((message, markdown))
             }
         };
-        self.bridge.latest("mail.open", load, move |s, loaded| match loaded {
-            Ok((message, markdown)) => {
-                s.mail.body = if message.html.is_some() { Body::Html } else { Body::Text };
-                s.mail.opened = Some(Opened { id, message: Some(Arc::new(message)), markdown });
-            }
-            Err(error) => {
-                s.mail.opened = None;
-                s.fail("The message didn't open", error);
-            }
-        });
+        self.bridge
+            .latest("mail.open", load, move |s, loaded| match loaded {
+                Ok((message, markdown)) => {
+                    s.mail.body = if message.html.is_some() {
+                        Body::Html
+                    } else {
+                        Body::Text
+                    };
+                    s.mail.opened = Some(Opened {
+                        id,
+                        message: Some(Arc::new(message)),
+                        markdown,
+                    });
+                }
+                Err(error) => {
+                    s.mail.opened = None;
+                    s.fail("The message didn't open", error);
+                }
+            });
 
-        let id = self.mail.opened.as_ref().map(|opened| opened.id.clone()).unwrap_or_default();
-        self.bridge.call(async move { server.mark_read(&id).await }, |_, marked| {
-            if let Err(error) = marked {
-                tracing::warn!(%error, "The message wasn't marked as read");
-            }
-        });
+        let id = self
+            .mail
+            .opened
+            .as_ref()
+            .map(|opened| opened.id.clone())
+            .unwrap_or_default();
+        self.bridge
+            .call(async move { server.mark_read(&id).await }, |_, marked| {
+                if let Err(error) = marked {
+                    tracing::warn!(%error, "The message wasn't marked as read");
+                }
+            });
     }
 
     pub fn delete_mail(&mut self) {
@@ -270,12 +297,13 @@ impl App {
             return;
         };
         self.mail.opened = None;
-        self.bridge.call(async move { server.delete_all().await }, |s, deleted| {
-            if let Err(error) = deleted {
-                s.fail("The mail wasn't deleted", error);
-            }
-            s.list_mail();
-        });
+        self.bridge
+            .call(async move { server.delete_all().await }, |s, deleted| {
+                if let Err(error) = deleted {
+                    s.fail("The mail wasn't deleted", error);
+                }
+                s.list_mail();
+            });
     }
 
     /// Reads every project's `.env` for how it sends mail.
@@ -308,7 +336,10 @@ impl App {
         match mail::connect(project, server) {
             Ok(_) => {
                 let name = project.name.clone();
-                self.tell(&format!("{name} sends its mail here now"), "Restart it if it's running.");
+                self.tell(
+                    &format!("{name} sends its mail here now"),
+                    "Restart it if it's running.",
+                );
                 self.check_wiring();
             }
             Err(error) => self.fail("The .env file wasn't changed", error),
@@ -317,11 +348,22 @@ impl App {
 
     /// Opens the message as a page, which shows the layout that the window can't.
     fn open_in_browser(&mut self, tx: &mut Tx) {
-        let message = self.mail.opened.as_ref().and_then(|opened| opened.message.as_ref());
+        let message = self
+            .mail
+            .opened
+            .as_ref()
+            .and_then(|opened| opened.message.as_ref());
         let Some(page) = message.and_then(|message| mail::browser_page(message)) else {
             return;
         };
-        let file = self.bridge.backend().app().config().app.storage_path("app").join("message.html");
+        let file = self
+            .bridge
+            .backend()
+            .app()
+            .config()
+            .app
+            .storage_path("app")
+            .join("message.html");
         let opened = std::fs::write(&file, page)
             .map_err(|error| error.to_string())
             .and_then(|()| tx.open_path(&file).map_err(|error| error.to_string()));
@@ -332,7 +374,11 @@ impl App {
 }
 
 fn subject(subject: &str) -> String {
-    if subject.trim().is_empty() { "(no subject)".to_owned() } else { subject.to_owned() }
+    if subject.trim().is_empty() {
+        "(no subject)".to_owned()
+    } else {
+        subject.to_owned()
+    }
 }
 
 pub fn toolbar(s: &App, k: &Kit, layer: &mut Vec<El>) -> Toolbar {
@@ -372,19 +418,30 @@ fn connections(s: &App, k: &Kit, layer: &mut Vec<El>) -> El {
             server.smtp_port
         )
     });
-    let list = s.mail.links.iter().fold(col().w_full().gap(8.0), |list, link| {
-        match s.project(link.project_id) {
-            Some(project) => list.child(connection(k, project, link.wiring.as_ref())),
-            None => list,
-        }
-    });
+    let list = s
+        .mail
+        .links
+        .iter()
+        .fold(col().w_full().gap(8.0), |list, link| {
+            match s.project(link.project_id) {
+                Some(project) => list.child(connection(k, project, link.wiring.as_ref())),
+                None => list,
+            }
+        });
 
     Popover::new("connections")
         .trigger(trigger)
         .title("Project connections")
-        .description(server)
         .width(400.0)
-        .child(col().w_full().max_h(320.0).scroll(ScrollSpec::default()).child(list).scroll_bar(k))
+        .child(theme::muted(k, server).wrap())
+        .child(
+            col()
+                .w_full()
+                .max_h(320.0)
+                .scroll(ScrollSpec::default())
+                .child(list)
+                .scroll_bar(k),
+        )
         .open(s.open == Some("connections"))
         .on_close(|s: &mut App| s.open = None)
         .build(k, layer)
@@ -409,7 +466,12 @@ fn connection(k: &Kit, project: &Project, wiring: Option<&Wiring>) -> El {
             col()
                 .grow(1.0)
                 .min_w(0.0)
-                .child(text(project.name.clone()).font(k.ty.small_medium).color(k.c.text_base).truncate())
+                .child(
+                    text(project.name.clone())
+                        .font(k.ty.small_medium)
+                        .color(k.c.text_base)
+                        .truncate(),
+                )
                 .child(theme::muted(k, state).truncate()),
         );
     if wiring == Some(&Wiring::Connected) {
@@ -430,7 +492,11 @@ fn connection(k: &Kit, project: &Project, wiring: Option<&Wiring>) -> El {
 
 pub fn view(s: &App, k: &Kit, layer: &mut Vec<El>) -> El {
     let Some(found) = &s.mail.found else {
-        return col().w_full().h_full().center().child(Spinner::new().build(k));
+        return col()
+            .w_full()
+            .h_full()
+            .center()
+            .child(Spinner::new().build(k));
     };
     if found.active.is_none() {
         return no_server(k);
@@ -468,15 +534,16 @@ fn no_server(k: &Kit) -> El {
 }
 
 fn filters(s: &App, k: &Kit, layer: &mut Vec<El>) -> El {
-    let search = TextInput::new(&s.mail.search)
+    let mut search = TextInput::new(&s.mail.search)
         .width(None)
         .placeholder("Search mail")
         .leading_icon(&glyphs::SEARCH)
-        .clear_button()
         .on_edit(|s: &mut App| &mut s.mail.search)
-        .on_change(|s: &mut App, _| s.mail.refresh())
-        .build(k)
-        .key("mail-search");
+        .on_change(|s: &mut App, _| s.mail.refresh());
+    if !s.mail.search.text.is_empty() {
+        search = search.clear_button();
+    }
+    let search = search.build(k).key("mail-search");
     let mut bar = row()
         .key("mail-filters")
         .w_full()
@@ -526,7 +593,10 @@ fn filters(s: &App, k: &Kit, layer: &mut Vec<El>) -> El {
 fn list(s: &App, k: &Kit) -> El {
     if s.mail.rows.is_empty() {
         let (title, hint) = if s.mail.messages.is_empty() {
-            ("No mail yet", "Messages appear here as your apps send them.")
+            (
+                "No mail yet",
+                "Messages appear here as your apps send them.",
+            )
         } else {
             ("No messages match", "Try another search or sender.")
         };
@@ -534,8 +604,11 @@ fn list(s: &App, k: &Kit) -> El {
     }
 
     let kit = k.clone();
-    let names: HashMap<i64, String> =
-        s.projects.iter().map(|project| (project.id, project.name.clone())).collect();
+    let names: HashMap<i64, String> = s
+        .projects
+        .iter()
+        .map(|project| (project.id, project.name.clone()))
+        .collect();
     let rows = col()
         .key("mail-rows")
         .w_full()
@@ -560,8 +633,15 @@ fn list(s: &App, k: &Kit) -> El {
 fn summary(s: &App, k: &Kit, message: &Summary, names: &HashMap<i64, String>) -> El {
     let id = message.id.clone();
     let selected = s.mail.opened.as_ref().is_some_and(|opened| opened.id == id);
-    let project = s.mail.project_for(&message.from.address).and_then(|id| names.get(&id));
-    let weight = if message.read { k.ty.small } else { k.ty.small_medium };
+    let project = s
+        .mail
+        .project_for(&message.from.address)
+        .and_then(|id| names.get(&id));
+    let weight = if message.read {
+        k.ty.small
+    } else {
+        k.ty.small_medium
+    };
 
     let mut first = row().w_full().gap(8.0).center_y().child(
         text(message.from.short().to_owned())
@@ -573,13 +653,20 @@ fn summary(s: &App, k: &Kit, message: &Summary, names: &HashMap<i64, String>) ->
     );
     if let Some(name) = project {
         first = first.child(
-            Badge::new(name.clone()).variant(BadgeVariant::Subtle).build(k).max_w(120.0),
+            Badge::new(name.clone())
+                .variant(BadgeVariant::Subtle)
+                .build(k)
+                .max_w(120.0),
         );
     }
     if let Some(date) = message.date {
         first = first.child(theme::muted(k, history::when(date)));
     }
-    let dot = if message.read { rune::Color::TRANSPARENT } else { k.c.info.icon };
+    let dot = if message.read {
+        rune::Color::TRANSPARENT
+    } else {
+        k.c.info.icon
+    };
     let mut line = row()
         .w_full()
         .h(58.0)
@@ -602,7 +689,11 @@ fn summary(s: &App, k: &Kit, message: &Summary, names: &HashMap<i64, String>) ->
             col().grow(1.0).min_w(0.0).gap(3.0).child(first).child(
                 text(subject(&message.subject))
                     .font(weight)
-                    .color(if message.read { k.c.text_muted } else { k.c.text_base })
+                    .color(if message.read {
+                        k.c.text_muted
+                    } else {
+                        k.c.text_base
+                    })
                     .w_full()
                     .truncate(),
             ),
@@ -625,7 +716,11 @@ fn message(s: &App, k: &Kit) -> El {
         ));
     };
     let Some(message) = &opened.message else {
-        return col().w_full().h_full().center().child(Spinner::new().build(k));
+        return col()
+            .w_full()
+            .h_full()
+            .center()
+            .child(Spinner::new().build(k));
     };
 
     let body = match s.mail.body {
@@ -635,7 +730,10 @@ fn message(s: &App, k: &Kit) -> El {
                 .selectable(true)
                 .on_link_tx(|s: &mut App, url, tx: &mut Tx| {
                     // A message can carry any scheme, and some start programs...
-                    if !["http://", "https://", "mailto:"].iter().any(|safe| url.starts_with(safe)) {
+                    if !["http://", "https://", "mailto:"]
+                        .iter()
+                        .any(|safe| url.starts_with(safe))
+                    {
                         s.fail("Nexus doesn't open links like this", url);
                     } else if let Err(error) = tx.open_url(url) {
                         s.fail("The link didn't open", error);
@@ -645,12 +743,17 @@ fn message(s: &App, k: &Kit) -> El {
         ),
         Body::Html | Body::Text => page(
             k,
-            text(message.text.clone().unwrap_or_else(|| "This message has no text part.".into()))
-                .font(k.ty.body)
-                .color(k.c.text_base)
-                .w_full()
-                .wrap_anywhere()
-                .selectable(true),
+            text(
+                message
+                    .text
+                    .clone()
+                    .unwrap_or_else(|| "This message has no text part.".into()),
+            )
+            .font(k.ty.body)
+            .color(k.c.text_base)
+            .w_full()
+            .wrap_anywhere()
+            .selectable(true),
         ),
         Body::Source => CodeView::new(&message.source)
             .key("mail-source")
@@ -689,7 +792,11 @@ fn page(k: &Kit, content: El) -> El {
 fn headers(s: &App, k: &Kit, message: &Arc<Message>) -> El {
     let bodies: Vec<(&str, Body)> = [
         ("HTML", Body::Html, message.html.is_some()),
-        ("Text", Body::Text, message.text.is_some() || message.html.is_none()),
+        (
+            "Text",
+            Body::Text,
+            message.text.is_some() || message.html.is_none(),
+        ),
         ("Source", Body::Source, true),
     ]
     .into_iter()
@@ -710,30 +817,39 @@ fn headers(s: &App, k: &Kit, message: &Arc<Message>) -> El {
         .build(k);
 
     let people = |people: &[mail::Person]| {
-        people.iter().map(ToString::to_string).collect::<Vec<_>>().join(", ")
+        people
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join(", ")
     };
-    let mut facts = vec![("From", message.from.to_string()), ("To", people(&message.to))];
+    let mut facts = vec![
+        ("From", message.from.to_string()),
+        ("To", people(&message.to)),
+    ];
     if !message.cc.is_empty() {
         facts.push(("Cc", people(&message.cc)));
     }
-    let facts = facts.into_iter().fold(col().w_full().gap(3.0), |facts, (name, value)| {
-        facts.child(
-            row()
-                .w_full()
-                .gap(8.0)
-                .items_start()
-                .child(theme::muted(k, name).w(36.0))
-                .child(
-                    text(value)
-                        .font(k.ty.small)
-                        .color(k.c.text_base)
-                        .grow(1.0)
-                        .min_w(0.0)
-                        .wrap_anywhere()
-                        .selectable(true),
-                ),
-        )
-    });
+    let facts = facts
+        .into_iter()
+        .fold(col().w_full().gap(3.0), |facts, (name, value)| {
+            facts.child(
+                row()
+                    .w_full()
+                    .gap(8.0)
+                    .items_start()
+                    .child(theme::muted(k, name).w(36.0))
+                    .child(
+                        text(value)
+                            .font(k.ty.small)
+                            .color(k.c.text_base)
+                            .grow(1.0)
+                            .min_w(0.0)
+                            .wrap_anywhere()
+                            .selectable(true),
+                    ),
+            )
+        });
 
     let mut title = row().w_full().gap(12.0).items_start().child(
         text(subject(&message.subject))
@@ -749,7 +865,12 @@ fn headers(s: &App, k: &Kit, message: &Arc<Message>) -> El {
     if let Some(date) = message.date {
         title = title.child(theme::muted(k, history::when(date)));
     }
-    let mut bar = row().w_full().gap(8.0).center_y().child(views).child(spacer());
+    let mut bar = row()
+        .w_full()
+        .gap(8.0)
+        .center_y()
+        .child(views)
+        .child(spacer());
     if message.html.is_some() {
         bar = bar.child(
             Button::new("Open in browser")
@@ -772,10 +893,10 @@ fn headers(s: &App, k: &Kit, message: &Arc<Message>) -> El {
         .child(title)
         .child(facts);
     if !message.attachments.is_empty() {
-        let files = (0..message.attachments.len()).fold(
-            row().w_full().flex_wrap().gap(6.0),
-            |files, index| files.child(attachment(k, message, index)),
-        );
+        let files = (0..message.attachments.len())
+            .fold(row().w_full().flex_wrap().gap(6.0), |files, index| {
+                files.child(attachment(k, message, index))
+            });
         block = block.child(files);
     }
 
@@ -830,7 +951,10 @@ mod tests {
         Summary {
             id: id.into(),
             subject: format!("Subject {id}"),
-            from: Person { name: String::new(), address: from.into() },
+            from: Person {
+                name: String::new(),
+                address: from.into(),
+            },
             to: Vec::new(),
             date: None,
             read,
@@ -838,7 +962,11 @@ mod tests {
     }
 
     fn link(project_id: i64, sender: &str) -> Link {
-        Link { project_id, wiring: None, sender: Some(sender.into()) }
+        Link {
+            project_id,
+            wiring: None,
+            sender: Some(sender.into()),
+        }
     }
 
     fn ids(messages: &[Summary]) -> Vec<&str> {
@@ -863,7 +991,11 @@ mod tests {
     #[test]
     fn a_shared_address_belongs_to_no_project() {
         let mail = Mail {
-            links: vec![link(1, "shop@x"), link(2, "hello@example.com"), link(3, "hello@example.com")],
+            links: vec![
+                link(1, "shop@x"),
+                link(2, "hello@example.com"),
+                link(3, "hello@example.com"),
+            ],
             ..Mail::default()
         };
 
@@ -874,8 +1006,14 @@ mod tests {
 
     #[test]
     fn the_sender_filter_and_the_search_narrow_the_list() {
-        let mut mail = Mail { links: vec![link(1, "shop@x")], ..Mail::default() };
-        mail.receive(vec![summary("1", "shop@x", true), summary("2", "else@x", true)]);
+        let mut mail = Mail {
+            links: vec![link(1, "shop@x")],
+            ..Mail::default()
+        };
+        mail.receive(vec![
+            summary("1", "shop@x", true),
+            summary("2", "else@x", true),
+        ]);
         assert_eq!(mail.rows, [0, 1]);
 
         mail.sender = Sender::Project(1);

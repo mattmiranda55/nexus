@@ -70,7 +70,7 @@ pub async fn download(progress: impl Fn(f32) + Send + Sync) -> laravel::Result<(
                 "The download doesn't match Mailpit's release, so it was thrown away.",
             ));
         }
-        Ok(unpack(&archive, asset.ends_with(".zip"))?)
+        unpack(&archive, asset.ends_with(".zip"))
     })
     .await?
     .and_then(|files| {

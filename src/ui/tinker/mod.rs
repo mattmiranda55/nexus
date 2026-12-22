@@ -8,13 +8,15 @@ use std::time::{Duration, Instant};
 
 use rune::{Color, El, Key, KeyEvent, ScrollSpec, TextEdit, Tx, col, row, spacer, text};
 use rune_kit::{
-    Button, ButtonVariant, CodeEditor, ControlSize, IndentStyle, Kit, ScrollBar, SplitAxis, SplitPane,
+    Button, ButtonVariant, CodeEditor, ControlSize, IndentStyle, Kit, ScrollBar, SplitAxis,
+    SplitPane,
 };
 
 use super::{App, icons, theme};
 use crate::models::{Language, Project};
 use crate::services::projects;
 use crate::services::tinker::{self, Outcome, Stage};
+pub use output::View;
 
 /// How long after the last keystroke the code is saved.
 const SAVE_AFTER: Duration = Duration::from_millis(600);
@@ -60,7 +62,11 @@ impl Tinker {
     fn to_run(&self) -> &str {
         let selected = self.code.selected();
 
-        if selected.trim().is_empty() { &self.code.text } else { selected }
+        if selected.trim().is_empty() {
+            &self.code.text
+        } else {
+            selected
+        }
     }
 }
 
@@ -111,7 +117,16 @@ impl App {
             })
             .await
         };
-        self.bridge.latest(run_key(id), work, move |s, outcome| s.ran(id, outcome));
+        self.bridge
+            .latest(run_key(id), work, move |s, outcome| s.ran(id, outcome));
+    }
+
+    /// Runs the editor's code and shows the result in this view.
+    pub fn run_for(&mut self, view: View) {
+        if let Some(tinker) = self.tinker_mut() {
+            tinker.preferred = Some(view);
+        }
+        self.run_code(None);
     }
 
     fn ran(&mut self, project_id: i64, outcome: laravel::Result<Outcome>) {
@@ -130,7 +145,10 @@ impl App {
         let Some(id) = self.settings.active_project_id else {
             return;
         };
-        let Some(running) = self.tinkers.get_mut(&id).and_then(|tinker| tinker.running.take())
+        let Some(running) = self
+            .tinkers
+            .get_mut(&id)
+            .and_then(|tinker| tinker.running.take())
         else {
             return;
         };
@@ -140,8 +158,7 @@ impl App {
         if let Some(tinker) = self.tinkers.get_mut(&id) {
             tinker.result = Some(output::Shown::stopped(elapsed));
         }
-        let record =
-            async move { tinker::record(id, &running.code, false, elapsed).await };
+        let record = async move { tinker::record(id, &running.code, false, elapsed).await };
         self.bridge.call(record, |_, recorded| {
             if let Err(error) = recorded {
                 tracing::warn!(%error, "The stopped run isn't in the history");
@@ -195,23 +212,32 @@ pub fn view(s: &App, k: &Kit, project: &Project) -> El {
     let Some(tinker) = s.tinker() else {
         return rune::el();
     };
-    let axis = if s.settings.side_by_side { SplitAxis::Horizontal } else { SplitAxis::Vertical };
+    let axis = if s.settings.side_by_side {
+        SplitAxis::Horizontal
+    } else {
+        SplitAxis::Vertical
+    };
 
-    SplitPane::new(axis, tinker.split, editor(k, project, tinker), output::view(s, k, tinker))
-        .key("tinker")
-        .min_sizes(140.0, 140.0)
-        .label("Resize the editor and the result")
-        .on_change(|s: &mut App, split| {
-            if let Some(tinker) = s.tinker_mut() {
-                tinker.split = split;
-            }
-        })
-        .on_double_press(|s: &mut App| {
-            if let Some(tinker) = s.tinker_mut() {
-                tinker.split = 0.42;
-            }
-        })
-        .build(k)
+    SplitPane::new(
+        axis,
+        tinker.split,
+        editor(k, project, tinker),
+        output::view(s, k, tinker),
+    )
+    .key("tinker")
+    .min_sizes(140.0, 140.0)
+    .label("Resize the editor and the result")
+    .on_change(|s: &mut App, split| {
+        if let Some(tinker) = s.tinker_mut() {
+            tinker.split = split;
+        }
+    })
+    .on_double_press(|s: &mut App| {
+        if let Some(tinker) = s.tinker_mut() {
+            tinker.split = 0.42;
+        }
+    })
+    .build(k)
 }
 
 fn editor(k: &Kit, project: &Project, tinker: &Tinker) -> El {
@@ -253,7 +279,11 @@ fn editor(k: &Kit, project: &Project, tinker: &Tinker) -> El {
         .scroll_bar(k);
 
     let selection = !tinker.code.selected().trim().is_empty();
-    let shortcut = if cfg!(target_os = "macos") { "⌘↩" } else { "Ctrl+Enter" };
+    let shortcut = if cfg!(target_os = "macos") {
+        "⌘↩"
+    } else {
+        "Ctrl+Enter"
+    };
     let mut bar = row()
         .key("run-bar")
         .w_full()
@@ -304,5 +334,23 @@ fn editor(k: &Kit, project: &Project, tinker: &Tinker) -> El {
         .w_full()
         .h_full()
         .child(editor)
-        .child(bar.child(spacer()).child(theme::muted(k, tinker.language.label())))
+        .child(
+            bar.child(spacer())
+                .child(theme::muted(k, tinker.language.label())),
+        )
+}
+
+#[cfg(test)]
+impl App {
+    pub fn active_code(&self) -> Option<&str> {
+        self.tinker().map(|tinker| tinker.code.text.as_str())
+    }
+
+    pub fn is_running(&self) -> bool {
+        self.tinker().is_some_and(|tinker| tinker.running.is_some())
+    }
+
+    pub fn has_result(&self) -> bool {
+        self.tinker().is_some_and(|tinker| tinker.result.is_some())
+    }
 }

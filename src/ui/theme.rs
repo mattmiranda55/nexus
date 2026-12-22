@@ -54,7 +54,11 @@ pub fn blank(
         .padding(24.0)
         .gap(6.0)
         .child(icon(glyph, 20.0).color(k.c.icon_faint))
-        .child(text(title.to_owned()).font(k.ty.ui_medium).color(k.c.text_base))
+        .child(
+            text(title.to_owned())
+                .font(k.ty.ui_medium)
+                .color(k.c.text_base),
+        )
         .child(
             text(hint.to_owned())
                 .font(k.ty.small)

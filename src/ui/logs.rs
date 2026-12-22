@@ -12,7 +12,7 @@ use rune_notify::Notification;
 
 use super::{App, Dialog, icons, theme};
 use crate::models::{Language, Project};
-use crate::services::logs::{self, Accumulator, Entry, Level, TimeWindow, Update};
+use crate::services::logs::{self, Accumulator, Entry, Frame, Level, TimeWindow, Update};
 
 /// How many entries stay on screen.
 const KEPT: usize = 2000;
@@ -72,11 +72,18 @@ impl Logs {
     }
 
     fn refresh(&mut self) {
-        let shown = self.entries.entries().iter().enumerate().filter(|(_, entry)| {
-            self.window.as_ref().is_none_or(|window| window.contains(entry))
-                && (self.levels.is_empty() || self.levels.contains(&entry.level))
-                && entry.matches(&self.search.text)
-        });
+        let shown = self
+            .entries
+            .entries()
+            .iter()
+            .enumerate()
+            .filter(|(_, entry)| {
+                self.window
+                    .as_ref()
+                    .is_none_or(|window| window.contains(entry))
+                    && (self.levels.is_empty() || self.levels.contains(&entry.level))
+                    && entry.matches(&self.search.text)
+            });
         self.rows = fold_repeats(shown);
     }
 
@@ -113,7 +120,11 @@ fn fold_repeats<'a>(entries: impl Iterator<Item = (usize, &'a Entry)>) -> Vec<Ro
         });
         match rows.last_mut() {
             Some(row) if same => row.repeats += 1,
-            _ => rows.push(Row { index, id: format!("entry-{}", entry.id), repeats: 1 }),
+            _ => rows.push(Row {
+                index,
+                id: format!("entry-{}", entry.id),
+                repeats: 1,
+            }),
         }
         last = Some(entry);
     }
@@ -149,7 +160,10 @@ impl App {
             return;
         };
 
-        let recently = self.logs.last_alert.is_some_and(|at| at.elapsed() < BETWEEN_ALERTS);
+        let recently = self
+            .logs
+            .last_alert
+            .is_some_and(|at| at.elapsed() < BETWEEN_ALERTS);
         if !self.settings.notify_errors || recently || self.focused {
             return;
         }
@@ -216,14 +230,21 @@ impl App {
     pub fn open_in_editor(&mut self, path: &Path, line: u32, tx: &mut Tx) {
         let url = self.settings.editor.url(path, line);
         if let Err(error) = tx.open_url(&url) {
-            self.fail(&format!("{} didn't open", self.settings.editor.label()), error);
+            self.fail(
+                &format!("{} didn't open", self.settings.editor.label()),
+                error,
+            );
         }
     }
 }
 
 pub fn view(s: &App, k: &Kit, project: &Project, _: &mut Vec<El>) -> El {
     let body = match &s.logs.status {
-        Status::Opening => col().w_full().grow(1.0).center().child(Spinner::new().build(k)),
+        Status::Opening => col()
+            .w_full()
+            .grow(1.0)
+            .center()
+            .child(Spinner::new().build(k)),
         Status::Missing => missing(k, project),
         Status::Following(_) if s.logs.rows.is_empty() => {
             if s.logs.entries.entries().is_empty() {
@@ -259,19 +280,25 @@ pub fn view(s: &App, k: &Kit, project: &Project, _: &mut Vec<El>) -> El {
 }
 
 fn filters(s: &App, k: &Kit) -> El {
-    let search = TextInput::new(&s.logs.search)
+    let mut search = TextInput::new(&s.logs.search)
         .width(None)
         .placeholder("Search the log")
         .leading_icon(&glyphs::SEARCH)
-        .clear_button()
         .on_edit(|s: &mut App| &mut s.logs.search)
-        .on_change(|s: &mut App, _| s.logs.refresh())
-        .build(k)
-        .key("log-search");
+        .on_change(|s: &mut App, _| s.logs.refresh());
+    if !s.logs.search.text.is_empty() {
+        search = search.clear_button();
+    }
+    let search = search.build(k).key("log-search");
 
     // Only the levels there are, and those being filtered by...
-    let present: HashSet<Level> =
-        s.logs.entries.entries().iter().map(|entry| entry.level).collect();
+    let present: HashSet<Level> = s
+        .logs
+        .entries
+        .entries()
+        .iter()
+        .map(|entry| entry.level)
+        .collect();
     let levels = Level::ALL
         .into_iter()
         .filter(|level| present.contains(level) || s.logs.levels.contains(level))
@@ -279,7 +306,11 @@ fn filters(s: &App, k: &Kit) -> El {
             let on = s.logs.levels.contains(&level);
             levels.child(
                 Button::new(level.name())
-                    .variant(if on { ButtonVariant::Neutral } else { ButtonVariant::GhostMuted })
+                    .variant(if on {
+                        ButtonVariant::Neutral
+                    } else {
+                        ButtonVariant::GhostMuted
+                    })
                     .control_size(ControlSize::Small)
                     .leading(dot(theme::level_color(k, level)))
                     .on_press(move |s: &mut App| {
@@ -321,7 +352,11 @@ fn filters(s: &App, k: &Kit) -> El {
     bar = bar.child(rune::spacer());
 
     if let Status::Following(path) = &s.logs.status {
-        let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
+        let name = path
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .into_owned();
         let path = path.clone();
         bar = bar
             .child(dot(k.c.success.icon))
@@ -406,12 +441,20 @@ fn list(s: &App, k: &Kit) -> El {
         .w_full()
         .grow(1.0)
         .min_h(0.0)
-        .scroll(ScrollSpec::stick_bottom())
+        // Opening an entry would otherwise scroll past it, to the end of its stack trace...
+        .scroll(ScrollSpec {
+            stick_bottom: s.logs.expanded.is_empty(),
+        })
         .on_at_bottom(|s: &mut App, at_bottom| s.logs.at_bottom = at_bottom)
         .child(rows)
         .scroll_bar(k);
 
-    let mut body = col().key("log-body").w_full().grow(1.0).min_h(0.0).child(list);
+    let mut body = col()
+        .key("log-body")
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .child(list);
     if !s.logs.at_bottom {
         body = body.child(
             Button::new("Latest")
@@ -431,7 +474,8 @@ fn list(s: &App, k: &Kit) -> El {
 fn entry_row(s: &App, k: &Kit, entry: &Entry, repeats: usize) -> El {
     let id = entry.id;
     let open = s.logs.expanded.contains(&id);
-    let has_more = !entry.details.is_empty() || entry.message.contains('\n');
+    // A long message is cut to one line...
+    let has_more = !entry.details.is_empty() || entry.message.len() > 80;
     let color = theme::level_color(k, entry.level);
     // The date is the same all the way down, and the full time is in the details...
     let time = entry.time.get(11..19).unwrap_or(&entry.time).to_owned();
@@ -443,8 +487,18 @@ fn entry_row(s: &App, k: &Kit, entry: &Entry, repeats: usize) -> El {
         .px(12.0)
         .gap(10.0)
         .center_y()
-        .child(text(time).font(theme::CODE_SMALL).color(k.c.text_faint).help(entry.time.clone()))
-        .child(text(entry.level.name()).font(theme::CODE_SMALL).color(color).w(64.0))
+        .child(
+            text(time)
+                .font(theme::CODE_SMALL)
+                .color(k.c.text_faint)
+                .help(entry.time.clone()),
+        )
+        .child(
+            text(entry.level.name())
+                .font(theme::CODE_SMALL)
+                .color(color)
+                .w(64.0),
+        )
         .child(
             text(entry.message.lines().next().unwrap_or_default().to_owned())
                 .font(theme::CODE_SMALL)
@@ -494,13 +548,23 @@ fn entry_row(s: &App, k: &Kit, entry: &Entry, repeats: usize) -> El {
 
 fn details(s: &App, k: &Kit, entry: &Entry) -> El {
     let copy = entry.text();
+    let mut shown = copy.clone();
     let mut frames = col().gap(2.0).items_start();
     if let Some(project) = s.active() {
-        for (index, frame) in entry.frames.iter().take(8).enumerate() {
+        // Every line of a trace starts with it...
+        let relative = |text: &str| {
+            ['/', '\\']
+                .into_iter()
+                .fold(text.to_owned(), |text, separator| {
+                    text.replace(&format!("{}{separator}", project.path), "")
+                })
+        };
+        shown = relative(&shown);
+        for (index, frame) in own_frames(&entry.frames).into_iter().take(6).enumerate() {
             let path = frame.path(Path::new(&project.path));
             let line = frame.line;
             frames = frames.child(
-                Button::new(format!("{}:{line}", frame.file))
+                Button::new(format!("{}:{line}", relative(&frame.file)))
                     .variant(ButtonVariant::GhostMuted)
                     .control_size(ControlSize::Small)
                     .leading_with(|color| rune::icon(&glyphs::FILE_CODE, 14.0).color(color))
@@ -520,23 +584,46 @@ fn details(s: &App, k: &Kit, entry: &Entry) -> El {
         .pb(10.0)
         .gap(8.0)
         .child(
-            row().w_full().justify_between().items_start().child(frames).child(
-                IconButton::new(&glyphs::COPY)
-                    .variant(IconButtonVariant::GhostMuted)
-                    .label("Copy the entry")
-                    .on_press(move |_: &mut App, tx: &mut Tx| tx.copy(copy.clone()))
-                    .build(k)
-                    .key("copy-entry"),
-            ),
+            row()
+                .w_full()
+                .justify_between()
+                .items_start()
+                .child(frames)
+                .child(
+                    IconButton::new(&glyphs::COPY)
+                        .variant(IconButtonVariant::GhostMuted)
+                        .label("Copy the entry")
+                        .on_press(move |_: &mut App, tx: &mut Tx| tx.copy(copy.clone()))
+                        .build(k)
+                        .key("copy-entry"),
+                ),
         )
         .child(
-            text(entry.text())
+            text(shown)
                 .font(theme::CODE_SMALL)
                 .color(k.c.text_muted)
                 .w_full()
                 .wrap_anywhere()
                 .selectable(true),
         )
+}
+
+/// The frames in the project's own code, or all of them when there are none, without repeats.
+fn own_frames(frames: &[Frame]) -> Vec<&Frame> {
+    let is_own = |frame: &&Frame| {
+        !frame
+            .file
+            .split(['/', '\\'])
+            .any(|part| matches!(part, "vendor" | "registry" | "mod"))
+    };
+    let mut own: Vec<&Frame> = frames.iter().filter(is_own).collect();
+    if own.is_empty() {
+        own = frames.iter().collect();
+    }
+    let mut seen = HashSet::new();
+    own.retain(|frame| seen.insert((&frame.file, frame.line)));
+
+    own
 }
 
 fn dot(color: rune::Color) -> El {
@@ -553,6 +640,13 @@ fn capitalized(word: &str) -> String {
 }
 
 #[cfg(test)]
+impl Logs {
+    pub fn shown(&self) -> usize {
+        self.rows.len()
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -563,14 +657,22 @@ mod tests {
 
     fn logs() -> Logs {
         let mut logs = Logs::default();
-        logs.apply(Update::Opened { path: "laravel.log".into(), recent: LOG.into() });
+        logs.apply(Update::Opened {
+            path: "laravel.log".into(),
+            recent: LOG.into(),
+        });
         logs
     }
 
     fn shown(logs: &Logs) -> Vec<(&str, usize)> {
         logs.rows
             .iter()
-            .map(|row| (logs.entries.entries()[row.index].message.as_str(), row.repeats))
+            .map(|row| {
+                (
+                    logs.entries.entries()[row.index].message.as_str(),
+                    row.repeats,
+                )
+            })
             .collect()
     }
 
@@ -593,6 +695,22 @@ mod tests {
         });
         logs.refresh();
         assert_eq!(shown(&logs), [("Boom", 1), ("Fine", 1)]);
+    }
+
+    #[test]
+    fn frames_in_the_projects_own_code_come_alone() {
+        let frame = |file: &str, line| Frame {
+            file: file.into(),
+            line,
+        };
+        let vendor = frame("/app/vendor/laravel/framework/src/Kernel.php", 1);
+        let own = frame("/app/app/Models/User.php", 9);
+
+        assert_eq!(
+            own_frames(&[vendor.clone(), own.clone(), own.clone()]),
+            [&own]
+        );
+        assert_eq!(own_frames(std::slice::from_ref(&vendor)), [&vendor]);
     }
 
     #[test]

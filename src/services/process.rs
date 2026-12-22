@@ -16,6 +16,8 @@ use tokio::process::Child;
 /// Everything a child prints is kept in memory, so there is a ceiling.
 const MAX_OUTPUT: usize = 32 * 1024 * 1024;
 
+type OnLine<'a> = Box<dyn Fn(&str) + Send + Sync + 'a>;
+
 pub struct Process<'a> {
     program: PathBuf,
     args: Vec<OsString>,
@@ -23,7 +25,7 @@ pub struct Process<'a> {
     env: Vec<(String, Option<OsString>)>,
     input: Vec<u8>,
     timeout: Option<Duration>,
-    on_stderr: Option<Box<dyn Fn(&str) + Send + Sync + 'a>>,
+    on_stderr: Option<OnLine<'a>>,
 }
 
 #[derive(Debug, Default)]

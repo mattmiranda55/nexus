@@ -23,20 +23,22 @@ impl App {
         };
         self.dialog = Some(Dialog::History);
         self.history = History::default();
-        self.bridge.latest("history", Run::history(id), |s, runs| match runs {
-            Ok(runs) => s.history = History { runs, loaded: true },
-            Err(error) => s.fail("The history didn't load", error),
-        });
+        self.bridge
+            .latest("history", Run::history(id), |s, runs| match runs {
+                Ok(runs) => s.history = History { runs, loaded: true },
+                Err(error) => s.fail("The history didn't load", error),
+            });
     }
 
     fn clear_history(&mut self) {
         let Some(id) = self.settings.active_project_id else {
             return;
         };
-        self.bridge.latest("history", Run::clear(id), |s, cleared| match cleared {
-            Ok(()) => s.history.runs.clear(),
-            Err(error) => s.fail("The history wasn't cleared", error),
-        });
+        self.bridge
+            .latest("history", Run::clear(id), |s, cleared| match cleared {
+                Ok(()) => s.history.runs.clear(),
+                Err(error) => s.fail("The history wasn't cleared", error),
+            });
     }
 
     fn reuse_run(&mut self, id: i64) {
@@ -65,10 +67,9 @@ pub fn view(s: &App, k: &Kit, layer: &mut Vec<El>) {
             .w_full()
             .h(420.0)
             .scroll(ScrollSpec::default())
-            .child(
-                runs.iter()
-                    .fold(col().w_full().gap(2.0), |list, run| list.child(run_row(k, run))),
-            )
+            .child(runs.iter().fold(col().w_full().gap(2.0), |list, run| {
+                list.child(run_row(k, run))
+            }))
             .scroll_bar(k)
     };
     let mut footer = row().w_full().gap(8.0);
@@ -82,7 +83,10 @@ pub fn view(s: &App, k: &Kit, layer: &mut Vec<El>) {
         );
     }
     let footer = footer.child(spacer()).child(
-        Button::new("Close").on_press(|s: &mut App| s.dialog = None).build(k).key("close-history"),
+        Button::new("Close")
+            .on_press(|s: &mut App| s.dialog = None)
+            .build(k)
+            .key("close-history"),
     );
 
     rune_kit::Dialog::new("history-dialog", "Run history")
@@ -99,8 +103,11 @@ pub fn view(s: &App, k: &Kit, layer: &mut Vec<El>) {
 fn run_row(k: &Kit, run: &Run) -> El {
     let id = run.id;
     let code = run.code.clone();
-    let (status, variant) =
-        if run.ok { ("OK", BadgeVariant::Success) } else { ("Failed", BadgeVariant::Danger) };
+    let (status, variant) = if run.ok {
+        ("OK", BadgeVariant::Success)
+    } else {
+        ("Failed", BadgeVariant::Danger)
+    };
 
     row()
         .key(format!("run-{id}"))
@@ -122,9 +129,12 @@ fn run_row(k: &Kit, run: &Run) -> El {
                 .focusable(true)
                 .hover(k.c.hover)
                 .on_press(move |s: &mut App| s.reuse_run(id))
-                .child(col().w(52.0).items_start().child(
-                    Badge::new(status).variant(variant).build(k),
-                ))
+                .child(
+                    col()
+                        .w(52.0)
+                        .items_start()
+                        .child(Badge::new(status).variant(variant).build(k)),
+                )
                 .child(
                     text(preview(&run.code))
                         .font(theme::CODE_SMALL)
@@ -150,7 +160,10 @@ fn run_row(k: &Kit, run: &Run) -> El {
 /// The time today, or the day before that, where the user is.
 pub fn when(at: Timestamp) -> String {
     let zone = TimeZone::system();
-    let (then, now) = (at.to_zoned_datetime(zone.clone()), Timestamp::now().to_zoned_datetime(zone));
+    let (then, now) = (
+        at.to_zoned_datetime(zone.clone()),
+        Timestamp::now().to_zoned_datetime(zone),
+    );
     let format = if then.date() == now.date() {
         "%H:%M"
     } else if then.year() == now.year() {
@@ -166,9 +179,17 @@ pub fn when(at: Timestamp) -> String {
 fn preview(code: &str) -> String {
     const LONGEST: usize = 80;
 
-    let lines = || code.lines().map(str::trim).filter(|line| !line.is_empty() && *line != "<?php");
+    let lines = || {
+        code.lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty() && *line != "<?php")
+    };
     let line = lines()
-        .find(|line| !["//", "/*", "*", "# "].iter().any(|mark| line.starts_with(mark)))
+        .find(|line| {
+            !["//", "/*", "*", "# "]
+                .iter()
+                .any(|mark| line.starts_with(mark))
+        })
         .or_else(|| lines().next())
         .unwrap_or_default();
 
@@ -185,7 +206,10 @@ mod tests {
 
     #[test]
     fn previews_skip_blank_lines_and_comments() {
-        assert_eq!(preview("\n// Count them\nUser::count();\nx"), "User::count();");
+        assert_eq!(
+            preview("\n// Count them\nUser::count();\nx"),
+            "User::count();"
+        );
         assert_eq!(preview("<?php\n/* a\n * b\n */\n$a = 1;"), "$a = 1;");
         assert_eq!(preview("// only a comment"), "// only a comment");
         assert_eq!(preview(""), "");

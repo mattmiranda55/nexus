@@ -53,10 +53,14 @@ struct Output {
 impl Output {
     fn failed(message: impl std::fmt::Display) -> Self {
         Self {
-            raw: format!("Error: {message}"),
+            raw: error_text(message),
             envelope: None,
         }
     }
+}
+
+fn error_text(message: impl std::fmt::Display) -> String {
+    format!("Error: {message}")
 }
 
 /// The code a project's editor starts with.

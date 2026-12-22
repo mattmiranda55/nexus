@@ -47,10 +47,14 @@ impl Grid {
             })
             .collect();
 
-        let sort = self.state.sort().and_then(|(id, dir)| Some((id.parse::<usize>().ok()?, dir)));
+        let sort = self
+            .state
+            .sort()
+            .and_then(|(id, dir)| Some((id.parse::<usize>().ok()?, dir)));
         if let Some((column, dir)) = sort {
             let rows = &self.rows;
-            self.order.sort_by(|a, b| compare(&rows[*a][column], &rows[*b][column], dir));
+            self.order
+                .sort_by(|a, b| compare(&rows[*a][column], &rows[*b][column], dir));
         }
     }
 
@@ -62,7 +66,9 @@ impl Grid {
         let line = |cells: Vec<String>| cells.join(",") + "\r\n";
         let mut csv = line(self.columns.iter().map(|name| csv_cell(name)).collect());
         for row in self.shown() {
-            csv.push_str(&line(row.iter().map(|cell| csv_cell(&cell_text(cell))).collect()));
+            csv.push_str(&line(
+                row.iter().map(|cell| csv_cell(&cell_text(cell))).collect(),
+            ));
         }
 
         csv
@@ -72,7 +78,13 @@ impl Grid {
         let records: Vec<Value> = self
             .shown()
             .map(|row| {
-                Value::Object(self.columns.iter().cloned().zip(row.iter().cloned()).collect())
+                Value::Object(
+                    self.columns
+                        .iter()
+                        .cloned()
+                        .zip(row.iter().cloned())
+                        .collect(),
+                )
             })
             .collect();
 
@@ -161,19 +173,20 @@ pub fn view(s: &App, k: &Kit, table: &Grid) -> El {
         );
     }
 
-    let filter = TextInput::new(&table.filter)
+    let mut filter = TextInput::new(&table.filter)
         .width(None)
         .placeholder("Filter rows")
         .leading_icon(&glyphs::SEARCH)
-        .clear_button()
         .on_edit_opt(|s: &mut App| grid_mut(s).map(|grid| &mut grid.filter))
         .on_change(|s: &mut App, _| {
             if let Some(grid) = grid_mut(s) {
                 grid.arrange();
             }
-        })
-        .build(k)
-        .key("filter-rows");
+        });
+    if !table.filter.text.is_empty() {
+        filter = filter.clear_button();
+    }
+    let filter = filter.build(k).key("filter-rows");
     let count = match (table.order.len(), table.rows.len(), table.count) {
         (shown, held, _) if shown < held => format!("{shown} of {held} rows"),
         (shown, _, all) if shown < all => format!("The first {shown} of {all} rows"),

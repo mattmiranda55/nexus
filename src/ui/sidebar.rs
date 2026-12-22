@@ -1,6 +1,8 @@
 use rune::{El, FileDialogOptions, PointerPress, Tx};
 use rune_kit::shell::{Sidebar, SidebarRow, SidebarSection};
-use rune_kit::{Badge, BadgeVariant, IconButton, IconButtonVariant, Kit, MenuItem, context_menu, glyphs};
+use rune_kit::{
+    Badge, BadgeVariant, IconButton, IconButtonVariant, Kit, MenuItem, context_menu, glyphs,
+};
 
 use super::{App, Dialog, Place, icons, theme};
 use crate::models::Project;
@@ -67,7 +69,9 @@ fn row(s: &App, k: &Kit, project: &Project) -> El {
 }
 
 fn menu(s: &App, k: &Kit, list: El, layer: &mut Vec<El>) -> El {
-    let (id, point) = s.project_menu.map_or((0, None), |(id, point)| (id, Some(point)));
+    let (id, point) = s
+        .project_menu
+        .map_or((0, None), |(id, point)| (id, Some(point)));
 
     context_menu("project-menu", list, point)
         .item(MenuItem::new("Copy path").icon(&glyphs::COPY).on_select_tx(
@@ -78,16 +82,18 @@ fn menu(s: &App, k: &Kit, list: El, layer: &mut Vec<El>) -> El {
                 }
             },
         ))
-        .item(MenuItem::new("Show in file manager").icon(&glyphs::FOLDER_OPEN).on_select_tx(
-            move |s: &mut App, tx: &mut Tx| {
-                s.project_menu = None;
-                if let Some(path) = s.project(id).map(|project| project.path.clone())
-                    && let Err(error) = tx.reveal_path(&path)
-                {
-                    s.fail("The folder didn't open", error);
-                }
-            },
-        ))
+        .item(
+            MenuItem::new("Show in file manager")
+                .icon(&glyphs::FOLDER_OPEN)
+                .on_select_tx(move |s: &mut App, tx: &mut Tx| {
+                    s.project_menu = None;
+                    if let Some(path) = s.project(id).map(|project| project.path.clone())
+                        && let Err(error) = tx.reveal_path(&path)
+                    {
+                        s.fail("The folder didn't open", error);
+                    }
+                }),
+        )
         .separator()
         .item(
             MenuItem::new("Remove from Nexus…")

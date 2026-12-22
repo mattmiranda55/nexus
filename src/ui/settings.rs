@@ -11,8 +11,11 @@ use crate::models::{Editor, MailpitMode, Setting, Theme};
 use crate::services::mail::{self, mailpit};
 
 const STORE_AFTER: Duration = Duration::from_millis(500);
-const THEMES: [(&str, Theme); 3] =
-    [("System", Theme::System), ("Light", Theme::Light), ("Dark", Theme::Dark)];
+const THEMES: [(&str, Theme); 3] = [
+    ("System", Theme::System),
+    ("Light", Theme::Light),
+    ("Dark", Theme::Dark),
+];
 const MODES: [(&str, MailpitMode); 3] = [
     ("Off", MailpitMode::Off),
     ("While Nexus is open", MailpitMode::Nexus),
@@ -64,7 +67,11 @@ impl App {
     fn look_for_mailpit(&mut self) {
         let installed = async { mailpit::installed().is_some() };
         self.bridge.call(installed, |s, installed| {
-            s.form.mailpit = if installed { Mailpit::Installed } else { Mailpit::Absent };
+            s.form.mailpit = if installed {
+                Mailpit::Installed
+            } else {
+                Mailpit::Absent
+            };
         });
     }
 
@@ -73,10 +80,15 @@ impl App {
         self.settings.mail_url = filled(&self.form.mail_url);
         // Halfway through typing, neither is worth trying...
         let settings = self.settings.clone();
-        self.bridge.debounce("settings", STORE_AFTER, settings.store(), |s, saved| match saved {
-            Ok(()) => s.find_mail(),
-            Err(error) => s.fail("The settings weren't saved", error),
-        });
+        self.bridge.debounce(
+            "settings",
+            STORE_AFTER,
+            settings.store(),
+            |s, saved| match saved {
+                Ok(()) => s.find_mail(),
+                Err(error) => s.fail("The settings weren't saved", error),
+            },
+        );
     }
 
     fn download_mailpit(&mut self) {
@@ -92,16 +104,17 @@ impl App {
             })
             .await
         };
-        self.bridge.call(download, |s, downloaded| match downloaded {
-            Ok(()) => {
-                s.form.mailpit = Mailpit::Installed;
-                s.set_mailpit_mode(MailpitMode::Nexus);
-            }
-            Err(error) => {
-                s.form.mailpit = Mailpit::Absent;
-                s.fail("Mailpit didn't download", error);
-            }
-        });
+        self.bridge
+            .call(download, |s, downloaded| match downloaded {
+                Ok(()) => {
+                    s.form.mailpit = Mailpit::Installed;
+                    s.set_mailpit_mode(MailpitMode::Nexus);
+                }
+                Err(error) => {
+                    s.form.mailpit = Mailpit::Absent;
+                    s.fail("Mailpit didn't download", error);
+                }
+            });
     }
 
     fn set_mailpit_mode(&mut self, mode: MailpitMode) {
@@ -130,13 +143,19 @@ impl App {
 
     /// Prefers the server with this key, or none in particular.
     fn pin_mail_server(&mut self, key: &str) {
-        let server = self.mail.servers().iter().find(|server| server.key() == key).cloned();
+        let server = self
+            .mail
+            .servers()
+            .iter()
+            .find(|server| server.key() == key)
+            .cloned();
         self.settings.mail_pin = server.as_ref().map(mail::Server::key);
         let pin = async move { mail::pin(server.as_ref()).await };
-        self.bridge.latest("mail.pin", pin, |s, pinned| match pinned {
-            Ok(()) => s.find_mail(),
-            Err(error) => s.fail("The mail server wasn't remembered", error),
-        });
+        self.bridge
+            .latest("mail.pin", pin, |s, pinned| match pinned {
+                Ok(()) => s.find_mail(),
+                Err(error) => s.fail("The mail server wasn't remembered", error),
+            });
     }
 }
 
@@ -173,7 +192,9 @@ pub fn view(s: &App, k: &Kit, layer: &mut Vec<El>) {
 }
 
 fn general(s: &App, k: &Kit, lists: &mut Vec<El>) -> El {
-    let selected = THEMES.iter().position(|(_, theme)| *theme == s.settings.theme);
+    let selected = THEMES
+        .iter()
+        .position(|(_, theme)| *theme == s.settings.theme);
     let theme = SegmentedControl::new(&THEMES.map(|(label, _)| label), selected)
         .key("theme")
         .label("Theme")
@@ -196,7 +217,10 @@ fn general(s: &App, k: &Kit, lists: &mut Vec<El>) -> El {
         .on_close(|s: &mut App| s.open = None)
         .on_choose(|s: &mut App, label, _: &mut Tx| {
             s.open = None;
-            if let Some(editor) = Editor::ALL.into_iter().find(|editor| editor.label() == label) {
+            if let Some(editor) = Editor::ALL
+                .into_iter()
+                .find(|editor| editor.label() == label)
+            {
                 s.settings.editor = editor;
                 s.store_settings();
             }
@@ -245,9 +269,10 @@ fn mail_section(s: &App, k: &Kit, lists: &mut Vec<El>) -> El {
     }));
     let pin = s.settings.mail_pin.as_deref().unwrap_or(AUTOMATIC);
     if !options.iter().any(|option| option.id() == pin) {
-        options.push(SelectOption::new(pin, "Not running").detail(
-            pin.split_once('|').map_or(pin, |(_, url)| url).to_owned(),
-        ));
+        options.push(
+            SelectOption::new(pin, "Not running")
+                .detail(pin.split_once('|').map_or(pin, |(_, url)| url).to_owned()),
+        );
     }
     let server = Select::options("mail-server", options)
         .label("Mail server")
@@ -271,7 +296,12 @@ fn mail_section(s: &App, k: &Kit, lists: &mut Vec<El>) -> El {
         .key("mail-url");
 
     section(k, "Mail")
-        .child(setting(k, "Server", "Which one to read when several are running.", server))
+        .child(setting(
+            k,
+            "Server",
+            "Which one to read when several are running.",
+            server,
+        ))
         .child(
             Field::new()
                 .label("Another address")
@@ -303,9 +333,11 @@ fn mailpit_setting(s: &App, k: &Kit) -> El {
             .on_press(App::download_mailpit)
             .build(k)
             .key("download-mailpit"),
-        Mailpit::Downloading(part) => {
-            col().w(160.0).child(Progress::new(Some(part)).label("Downloading Mailpit").build(k))
-        }
+        Mailpit::Downloading(part) => col().w(160.0).child(
+            Progress::new(Some(part))
+                .label("Downloading Mailpit")
+                .build(k),
+        ),
         Mailpit::Busy => rune_kit::Spinner::new().build(k),
         Mailpit::Installed => Button::new("Remove")
             .variant(ButtonVariant::GhostMuted)
@@ -317,12 +349,17 @@ fn mailpit_setting(s: &App, k: &Kit) -> El {
     let mut block = col().w_full().gap(10.0).child(setting(
         k,
         "Nexus's own Mailpit",
-        &format!("For when no other mail server is running. Version {}.", mailpit::VERSION),
+        &format!(
+            "For when no other mail server is running. Version {}.",
+            mailpit::VERSION
+        ),
         control,
     ));
 
     if s.form.mailpit == Mailpit::Installed {
-        let selected = MODES.iter().position(|(_, mode)| *mode == s.settings.mailpit_mode);
+        let selected = MODES
+            .iter()
+            .position(|(_, mode)| *mode == s.settings.mailpit_mode);
         block = block.child(
             SegmentedControl::new(&MODES.map(|(label, _)| label), selected)
                 .key("mailpit-mode")
@@ -341,7 +378,11 @@ fn mailpit_setting(s: &App, k: &Kit) -> El {
 
 fn section(k: &Kit, title: &str) -> El {
     col().w_full().gap(14.0).child(
-        text(title.to_owned()).font(k.ty.ui_medium).color(k.c.text_muted).role("heading").level(3),
+        text(title.to_owned())
+            .font(k.ty.ui_medium)
+            .color(k.c.text_muted)
+            .role("heading")
+            .level(3),
     )
 }
 
@@ -356,5 +397,10 @@ fn setting(k: &Kit, label: &str, hint: &str, control: El) -> El {
         about = about.child(theme::muted(k, hint).wrap());
     }
 
-    row().w_full().gap(16.0).center_y().child(about).child(control)
+    row()
+        .w_full()
+        .gap(16.0)
+        .center_y()
+        .child(about)
+        .child(control)
 }

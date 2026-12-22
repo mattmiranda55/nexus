@@ -5,7 +5,8 @@ use std::time::Duration;
 use rune::{El, ScrollSpec, Tx, col, row, spacer, text};
 use rune_kit::{
     Badge, BadgeVariant, Button, ButtonVariant, CodeView, ControlSize, IconButton,
-    IconButtonVariant, Kit, ScrollBar, SegmentedControl, Tree, TreeItem, TreeModel, TreeStyle, glyphs,
+    IconButtonVariant, Kit, ScrollBar, SegmentedControl, Tree, TreeItem, TreeModel, TreeStyle,
+    glyphs,
 };
 use serde_json::Value;
 
@@ -68,7 +69,11 @@ struct Leaf {
 impl Shown {
     pub fn new(outcome: Outcome, preferred: Option<View>) -> Self {
         let mut shown = Self {
-            state: if outcome.ok { State::Finished } else { State::Failed },
+            state: if outcome.ok {
+                State::Finished
+            } else {
+                State::Failed
+            },
             type_name: None,
             timing: duration(outcome.elapsed),
             table: None,
@@ -81,12 +86,14 @@ impl Shown {
         };
         if let Some(envelope) = outcome.envelope {
             if let Some(ms) = envelope.timing.ms {
-                shown.timing =
-                    format!("{} · {} in total", milliseconds(ms), duration(outcome.elapsed));
+                shown.timing = format!(
+                    "{} · {} in total",
+                    milliseconds(ms),
+                    duration(outcome.elapsed)
+                );
             }
             // What the code printed is only in the raw output...
-            let nothing_returned =
-                envelope.root.kind == Kind::Null && !shown.raw.trim().is_empty();
+            let nothing_returned = envelope.root.kind == Kind::Null && !shown.raw.trim().is_empty();
             shown.type_name = Some(envelope.meta.type_name);
             shown.queries = envelope.queries;
             shown.table = envelope.table.map(Grid::new);
@@ -149,13 +156,23 @@ fn grow(
 ) {
     model.insert(parent, id.clone(), leaf(key, node));
     for (index, entry) in node.entries.iter().enumerate() {
-        grow(model, Some(&id), format!("{id}.{index}"), Some(&entry.key), &entry.node);
+        grow(
+            model,
+            Some(&id),
+            format!("{id}.{index}"),
+            Some(&entry.key),
+            &entry.node,
+        );
     }
     if node.truncated && node.kind != Kind::String {
         let hidden = node.count.saturating_sub(node.entries.len());
         let rest = Leaf {
             key: None,
-            value: if hidden > 0 { format!("… {hidden} more") } else { "…".into() },
+            value: if hidden > 0 {
+                format!("… {hidden} more")
+            } else {
+                "…".into()
+            },
             kind: Kind::Opaque,
             full: None,
         };
@@ -186,11 +203,19 @@ fn leaf(key: Option<&str>, node: &Node) -> Leaf {
         }
         Kind::List | Kind::Assoc => format!("array({})", node.count),
         Kind::Collection => {
-            format!("{} ({})", node.class.as_deref().unwrap_or("Collection"), node.count)
+            format!(
+                "{} ({})",
+                node.class.as_deref().unwrap_or("Collection"),
+                node.count
+            )
         }
         Kind::Model | Kind::Object | Kind::Opaque => {
             let class = node.class.clone().unwrap_or_default();
-            match node.preview.as_deref().filter(|preview| !preview.is_empty()) {
+            match node
+                .preview
+                .as_deref()
+                .filter(|preview| !preview.is_empty())
+            {
                 Some(preview) if class.is_empty() => preview.to_owned(),
                 Some(preview) => format!("{class} {preview}"),
                 None => class,
@@ -198,7 +223,12 @@ fn leaf(key: Option<&str>, node: &Node) -> Leaf {
         }
     };
 
-    Leaf { key: key.map(str::to_owned), value, kind: node.kind, full }
+    Leaf {
+        key: key.map(str::to_owned),
+        value,
+        kind: node.kind,
+        full,
+    }
 }
 
 fn duration(elapsed: Duration) -> String {
@@ -232,7 +262,11 @@ pub fn view(s: &App, k: &Kit, tinker: &Tinker) -> El {
     }
     .unwrap_or_else(|| raw(k, shown));
     // The last result stays while the next one is on its way, but dimmed...
-    let body = if tinker.running.is_some() { body.opacity(0.5) } else { body };
+    let body = if tinker.running.is_some() {
+        body.opacity(0.5)
+    } else {
+        body
+    };
 
     let mut pane = col()
         .key("output-pane")
@@ -298,18 +332,20 @@ fn header(k: &Kit, shown: &Shown) -> El {
         );
     }
 
-    bar.child(spacer()).child(theme::muted(k, shown.timing.clone())).child(
-        IconButton::new(&glyphs::COPY)
-            .variant(IconButtonVariant::GhostMuted)
-            .label("Copy the raw output")
-            .on_press(|s: &mut App, tx: &mut Tx| {
-                if let Some(shown) = s.tinker().and_then(|tinker| tinker.result.as_ref()) {
-                    tx.copy(shown.raw.clone());
-                }
-            })
-            .build(k)
-            .key("copy-output"),
-    )
+    bar.child(spacer())
+        .child(theme::muted(k, shown.timing.clone()))
+        .child(
+            IconButton::new(&glyphs::COPY)
+                .variant(IconButtonVariant::GhostMuted)
+                .label("Copy the raw output")
+                .on_press(|s: &mut App, tx: &mut Tx| {
+                    if let Some(shown) = s.tinker().and_then(|tinker| tinker.result.as_ref()) {
+                        tx.copy(shown.raw.clone());
+                    }
+                })
+                .build(k)
+                .key("copy-output"),
+        )
 }
 
 fn raw(k: &Kit, shown: &Shown) -> El {
@@ -365,7 +401,9 @@ fn tree_view(s: &App, k: &Kit, model: &TreeModel<Leaf>) -> El {
         let item = TreeItem::new(leaf.value.clone()).label_color(color);
         match &leaf.key {
             Some(key) => item.leading(
-                text(format!("{key}:")).font(theme::CODE_SMALL).color(kit.c.text_base),
+                text(format!("{key}:"))
+                    .font(theme::CODE_SMALL)
+                    .color(kit.c.text_base),
             ),
             None => item,
         }
@@ -376,7 +414,12 @@ fn tree_view(s: &App, k: &Kit, model: &TreeModel<Leaf>) -> El {
     .grow(1.0)
     .min_h(0.0);
 
-    let mut view = col().key("tree-view").w_full().grow(1.0).min_h(0.0).child(tree);
+    let mut view = col()
+        .key("tree-view")
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .child(tree);
     let full = model.cursor().and_then(|id| model.get(id)?.full.as_deref());
     if let Some(full) = full {
         view = view.child(
@@ -403,7 +446,11 @@ fn tree_view(s: &App, k: &Kit, model: &TreeModel<Leaf>) -> El {
 }
 
 fn logged(k: &Kit, shown: &Shown) -> El {
-    let entries = if shown.logged == 1 { "entry" } else { "entries" };
+    let entries = if shown.logged == 1 {
+        "entry"
+    } else {
+        "entries"
+    };
     let window = shown.log_window.clone();
 
     row()
@@ -414,7 +461,10 @@ fn logged(k: &Kit, shown: &Shown) -> El {
         .gap(10.0)
         .center_y()
         .border_sides([1.0, 0.0, 0.0, 0.0], k.c.border_muted)
-        .child(theme::muted(k, format!("{} log {entries} during this run", shown.logged)))
+        .child(theme::muted(
+            k,
+            format!("{} log {entries} during this run", shown.logged),
+        ))
         .child(
             Button::new("Show in Logs")
                 .variant(ButtonVariant::GhostMuted)
