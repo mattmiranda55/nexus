@@ -1,4 +1,4 @@
-use laravel::model::{create, model};
+use laravel::model::{create, model, update};
 use laravel::prelude::*;
 use laravel::time::Timestamp;
 use serde::{Deserialize, Serialize};
@@ -61,6 +61,9 @@ pub struct Setting {
     pub mail_pin: Option<String>,
     #[default]
     pub mailpit_mode: MailpitMode,
+    /// Tinker shows the result beside the code rather than below it.
+    #[default]
+    pub side_by_side: bool,
     pub created_at: Timestamp,
     pub updated_at: Timestamp,
 }
@@ -71,5 +74,23 @@ impl Setting {
             Some(setting) => Ok(setting),
             None => create!(Setting {}).await,
         }
+    }
+
+    /// Saves what the Settings window edits. The active project and the mail server have their own
+    /// ways in, which may have changed them since this copy was read.
+    pub async fn store(self) -> laravel::Result<()> {
+        let mut setting = Self::current().await?;
+        update!(setting {
+            theme: self.theme,
+            editor: self.editor,
+            php_path: self.php_path,
+            notify_errors: self.notify_errors,
+            notify_mail: self.notify_mail,
+            mail_url: self.mail_url,
+            side_by_side: self.side_by_side
+        })
+        .await?;
+
+        Ok(())
     }
 }

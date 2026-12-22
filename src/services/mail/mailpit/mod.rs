@@ -95,14 +95,15 @@ async fn run(binary: PathBuf) {
     }
 }
 
-/// Stops the one Nexus started, if it did.
-pub fn stop() {
-    if let Some(running) = RUNNING
+/// Stops the one Nexus started, if it did, and waits until it's gone.
+pub async fn stop() {
+    let running = RUNNING
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .take()
-    {
+        .take();
+    if let Some(running) = running {
         running.abort();
+        let _ = running.await;
     }
 }
 
@@ -116,14 +117,14 @@ pub async fn set_mode(mode: MailpitMode) -> laravel::Result<()> {
                 let binary =
                     installed().ok_or_else(|| std::io::Error::other("Download Mailpit first."))?;
                 // Both would want the same ports...
-                stop();
+                stop().await;
                 login::enable(&command(&binary)).await?;
             }
             MailpitMode::Off | MailpitMode::Nexus => {
                 if was == MailpitMode::Login {
                     login::disable().await?;
                 }
-                stop();
+                stop().await;
             }
         }
         update!(setting { mailpit_mode: mode }).await?;

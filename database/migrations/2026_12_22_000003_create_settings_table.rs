@@ -13,6 +13,7 @@ pub async fn migrate(tx: &mut Transaction<'_>) -> laravel::Result<()> {
             table.string("mail_url").nullable();
             table.string("mail_pin").nullable();
             table.string("mailpit_mode").default("off");
+            table.boolean("side_by_side").default(false);
             table.timestamps();
         })
         .await

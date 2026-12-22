@@ -2703,6 +2703,8 @@ dependencies = [
  "rmcp",
  "rune",
  "rune-kit",
+ "rune-laravel",
+ "rune-notify",
  "rustix",
  "serde",
  "serde_json",
@@ -3588,6 +3590,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "rune-laravel"
+version = "0.1.0"
+source = "git+https://github.com/mattmiranda55/rune-laravel?rev=53e225afc673b314803468f17ba071066ca0410d#53e225afc673b314803468f17ba071066ca0410d"
+dependencies = [
+ "laravel-rust",
+ "rune",
+ "thiserror",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
 name = "rune-layout"
 version = "0.0.1"
 source = "git+https://github.com/anomalyco/rune?rev=853ea709c1686806f5f3b7a5880ce0e8cf370fe0#853ea709c1686806f5f3b7a5880ce0e8cf370fe0"
@@ -3642,6 +3656,19 @@ version = "0.1.0"
 source = "git+https://github.com/anomalyco/rune?rev=853ea709c1686806f5f3b7a5880ce0e8cf370fe0#853ea709c1686806f5f3b7a5880ce0e8cf370fe0"
 dependencies = [
  "rune-alloc",
+]
+
+[[package]]
+name = "rune-notify"
+version = "0.0.1"
+source = "git+https://github.com/anomalyco/rune?rev=853ea709c1686806f5f3b7a5880ce0e8cf370fe0#853ea709c1686806f5f3b7a5880ce0e8cf370fe0"
+dependencies = [
+ "js-sys",
+ "rune-core",
+ "rune-dbus",
+ "rune-objc",
+ "rune-win32",
+ "wasm-bindgen",
 ]
 
 [[package]]
