@@ -32,7 +32,7 @@ Set `NEXUS_DATA_DIR` to a scratch folder for the last one, or it reads your own 
 
 ## Hard rules
 
-- **Windows compatibility is a hard requirement for every change.** Development is on macOS, but Windows is the primary test target. Accept both path separators, don't assume POSIX tools exist, and start programs only through `services::process` / `services::tools` (Windows needs `.exe`/`.bat` lookup, no console window, and a job object to kill grandchildren).
+- **Windows compatibility is a hard requirement for every change.** Development is on macOS, but Windows is the primary test target. Accept both path separators, don't assume POSIX tools exist, and start programs only through `services::process` / `services::tools` (Windows needs `.exe`/`.bat` lookup, no console window, and `taskkill /T` to end grandchildren).
 - **Never block the UI thread.** Everything in `src/ui` runs on it. I/O, processes and the database go through `Bridge`. Build futures lazily, inside `async {}` or an `async fn`: calling `tokio::time::sleep` or `spawn_blocking` outside one panics, because that thread has no reactor.
 - **`mcp:serve` owns stdout.** Never print there; logs go to a file in the data directory.
 - **The MCP server only reads.** No tool may change a project, mark mail as read or start a mail server.

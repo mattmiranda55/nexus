@@ -293,3 +293,87 @@ mod tests {
         assert!(error.to_string().starts_with("Could not start /nope/php"));
     }
 }
+
+#[cfg(all(test, windows))]
+mod windows_tests {
+    use super::*;
+
+    fn batch(dir: &tempfile::TempDir, name: &str, lines: &[&str]) {
+        std::fs::write(dir.path().join(name), lines.join("\r\n")).unwrap();
+    }
+
+    fn cmd(dir: &tempfile::TempDir, script: &str) -> Process<'static> {
+        Process::new("cmd.exe", dir.path()).args(["/D", "/C", script])
+    }
+
+    #[tokio::test]
+    async fn it_feeds_input_and_captures_both_streams() {
+        let dir = tempfile::tempdir().unwrap();
+        batch(
+            &dir,
+            "echo.bat",
+            &["@echo off", "findstr .", "echo oops>&2", "exit 3"],
+        );
+
+        let done = cmd(&dir, "echo.bat")
+            .input("hello\r\n")
+            .run()
+            .await
+            .unwrap();
+
+        assert!(!done.ok);
+        assert_eq!((done.stdout.trim(), done.stderr.trim()), ("hello", "oops"));
+    }
+
+    #[tokio::test]
+    async fn a_timeout_kills_grandchildren_too() {
+        let dir = tempfile::tempdir().unwrap();
+        // `ping` waits a second between tries, and `timeout` refuses to run without a console...
+        batch(
+            &dir,
+            "inner.bat",
+            &[
+                "@echo off",
+                "echo started> started.txt",
+                "ping -n 6 127.0.0.1 >nul",
+                "echo alive> alive.txt",
+            ],
+        );
+        batch(&dir, "outer.bat", &["@echo off", "cmd.exe /D /C inner.bat"]);
+
+        let error = cmd(&dir, "outer.bat")
+            .timeout(Duration::from_secs(2))
+            .run()
+            .await
+            .unwrap_err();
+        tokio::time::sleep(Duration::from_secs(6)).await;
+
+        assert!(matches!(error, Failure::TimedOut(_)));
+        assert!(dir.path().join("started.txt").exists(), "it never started");
+        assert!(
+            !dir.path().join("alive.txt").exists(),
+            "the grandchild outlived the timeout"
+        );
+    }
+
+    #[tokio::test]
+    async fn environment_variables_can_be_removed() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = [
+            "@echo off",
+            "if defined USERNAME (echo set) else (echo unset)",
+            "echo %ADDED%",
+        ];
+        batch(&dir, "env.bat", &script);
+
+        let done = cmd(&dir, "env.bat")
+            .without_env(["USERNAME".to_owned()])
+            .env("ADDED", "yes")
+            .run()
+            .await
+            .unwrap();
+
+        let lines: Vec<&str> = done.stdout.lines().collect();
+        assert_eq!(lines, ["unset", "yes"]);
+    }
+}
