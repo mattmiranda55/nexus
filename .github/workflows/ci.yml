@@ -45,8 +45,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { name: macos-arm64, os: macos-latest, target: aarch64-apple-darwin, formats: dmg }
-          - { name: macos-x64, os: macos-latest, target: x86_64-apple-darwin, formats: dmg }
+          - { name: macos-arm64, os: macos-latest, target: aarch64-apple-darwin, formats: app }
+          - { name: macos-x64, os: macos-latest, target: x86_64-apple-darwin, formats: app }
           - { name: windows-x64, os: windows-latest, target: x86_64-pc-windows-msvc, formats: "win-setup,win-zip" }
           - { name: linux-x64, os: ubuntu-latest, target: x86_64-unknown-linux-gnu, formats: "deb,tar-gz" }
     runs-on: ${{ matrix.os }}
@@ -66,6 +66,15 @@ jobs:
           rev=$(sed -n 's/^rune = .*rev = "\([0-9a-f]*\)".*/\1/p' Cargo.toml)
           cargo install --git https://github.com/anomalyco/rune --rev "$rev" --locked rune-cli
       - run: rune bundle --target ${{ matrix.target }} --format ${{ matrix.formats }} --out-dir dist
+      # Not Rune's own dmg: it lets hdiutil guess the size, which can come out too small.
+      - name: Make the disk image
+        if: runner.os == 'macOS'
+        run: |
+          mkdir image
+          mv dist/Nexus.app image/
+          ln -s /Applications image/Applications
+          megabytes=$(( $(du -sm image | cut -f1) + 100 ))
+          hdiutil create -volname Nexus -srcfolder image -size "${megabytes}m" -fs HFS+ -format UDZO "dist/nexus-${{ matrix.name }}.dmg"
       - uses: actions/upload-artifact@v7
         with:
           name: nexus-${{ matrix.name }}
