@@ -29,5 +29,7 @@ pub fn home() -> Option<PathBuf> {
 }
 
 fn env_path(key: &str) -> Option<PathBuf> {
-    env::var_os(key).filter(|value| !value.is_empty()).map(PathBuf::from)
+    env::var_os(key)
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
 }

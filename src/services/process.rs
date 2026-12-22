@@ -43,7 +43,9 @@ pub enum Failure {
 impl fmt::Display for Failure {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Start(program, error) => write!(f, "Could not start {}: {error}", program.display()),
+            Self::Start(program, error) => {
+                write!(f, "Could not start {}: {error}", program.display())
+            }
             Self::Io(error) => write!(f, "Lost the process: {error}"),
             Self::TimedOut(limit) => write!(f, "Execution timed out ({}s limit)", limit.as_secs()),
         }
@@ -117,8 +119,16 @@ impl<'a> Process<'a> {
         }
         detach(&mut command);
 
-        let mut child = Tree(command.spawn().map_err(|error| Failure::Start(self.program.clone(), error))?);
-        let (stdin, stdout, stderr) = (child.0.stdin.take(), child.0.stdout.take(), child.0.stderr.take());
+        let mut child = Tree(
+            command
+                .spawn()
+                .map_err(|error| Failure::Start(self.program.clone(), error))?,
+        );
+        let (stdin, stdout, stderr) = (
+            child.0.stdin.take(),
+            child.0.stdout.take(),
+            child.0.stderr.take(),
+        );
         let (input, on_stderr) = (self.input, self.on_stderr);
 
         let work = async {
@@ -130,7 +140,11 @@ impl<'a> Process<'a> {
                     let _ = stdin.shutdown().await;
                 }
             };
-            let ((), stdout, stderr) = tokio::join!(write, read(stdout, None), read(stderr, on_stderr.as_deref()));
+            let ((), stdout, stderr) = tokio::join!(
+                write,
+                read(stdout, None),
+                read(stderr, on_stderr.as_deref())
+            );
             let status = child.0.wait().await.map_err(Failure::Io)?;
 
             Ok(Finished {
@@ -141,7 +155,9 @@ impl<'a> Process<'a> {
         };
 
         match self.timeout {
-            Some(limit) => tokio::time::timeout(limit, work).await.unwrap_or(Err(Failure::TimedOut(limit))),
+            Some(limit) => tokio::time::timeout(limit, work)
+                .await
+                .unwrap_or(Err(Failure::TimedOut(limit))),
             None => work.await,
         }
     }
@@ -165,7 +181,9 @@ async fn read(
             if let Some(on_line) = on_line
                 && let Some(end) = bytes[reported..].iter().rposition(|byte| *byte == b'\n')
             {
-                String::from_utf8_lossy(&bytes[reported..=reported + end]).lines().for_each(on_line);
+                String::from_utf8_lossy(&bytes[reported..=reported + end])
+                    .lines()
+                    .for_each(on_line);
                 reported += end + 1;
             }
         }
@@ -194,7 +212,10 @@ impl Drop for Tree {
         let Some(id) = self.0.id() else { return };
 
         #[cfg(unix)]
-        if let Some(group) = i32::try_from(id).ok().and_then(rustix::process::Pid::from_raw) {
+        if let Some(group) = i32::try_from(id)
+            .ok()
+            .and_then(rustix::process::Pid::from_raw)
+        {
             let _ = rustix::process::kill_process_group(group, rustix::process::Signal::KILL);
         }
         #[cfg(windows)]
@@ -226,7 +247,10 @@ mod tests {
             .unwrap();
 
         assert!(!done.ok);
-        assert_eq!((done.stdout.as_str(), done.stderr.as_str()), ("hello", "oops\n"));
+        assert_eq!(
+            (done.stdout.as_str(), done.stderr.as_str()),
+            ("hello", "oops\n")
+        );
     }
 
     #[tokio::test]

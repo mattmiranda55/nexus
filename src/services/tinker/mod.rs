@@ -52,7 +52,10 @@ struct Output {
 
 impl Output {
     fn failed(message: impl std::fmt::Display) -> Self {
-        Self { raw: format!("Error: {message}"), envelope: None }
+        Self {
+            raw: format!("Error: {message}"),
+            envelope: None,
+        }
     }
 }
 
@@ -60,7 +63,9 @@ impl Output {
 pub fn starter(language: Language) -> &'static str {
     match language {
         Language::Php => "// Explore your app. Cmd/Ctrl+Enter runs it.\nUser::count();",
-        Language::Rust => "// Explore your app. Cmd/Ctrl+Enter runs it.\nUser::query().count().await?",
+        Language::Rust => {
+            "// Explore your app. Cmd/Ctrl+Enter runs it.\nUser::query().count().await?"
+        }
         Language::Go => {
             "// Explore your app. Cmd/Ctrl+Enter runs it.\nmodel.Query[models.User]().Count(ctx)"
         }
@@ -81,13 +86,22 @@ pub async fn run(
         match project.language {
             Language::Php => {
                 progress(Stage::Running);
-                php::run(directory, code, Setting::current().await?.php_path.as_deref()).await
+                php::run(
+                    directory,
+                    code,
+                    Setting::current().await?.php_path.as_deref(),
+                )
+                .await
             }
             Language::Rust => rust::run(directory, code, &progress).await,
             Language::Go => go::run(directory, code, &progress).await,
         }
     } else {
-        Output::failed(format_args!("{} is no longer a Laravel project for {}", project.path, project.language.label()))
+        Output::failed(format_args!(
+            "{} is no longer a Laravel project for {}",
+            project.path,
+            project.language.label()
+        ))
     };
 
     let outcome = Outcome {
@@ -103,8 +117,19 @@ pub async fn run(
 }
 
 /// Records a run, including one that was stopped and so never returned an outcome.
-pub async fn record(project_id: i64, code: &str, ok: bool, elapsed: Duration) -> laravel::Result<()> {
-    Run::record(project_id, code.to_owned(), ok, i64::try_from(elapsed.as_millis()).unwrap_or(i64::MAX)).await
+pub async fn record(
+    project_id: i64,
+    code: &str,
+    ok: bool,
+    elapsed: Duration,
+) -> laravel::Result<()> {
+    Run::record(
+        project_id,
+        code.to_owned(),
+        ok,
+        i64::try_from(elapsed.as_millis()).unwrap_or(i64::MAX),
+    )
+    .await
 }
 
 /// A process in the project's directory, with an environment that's the project's own.
@@ -126,7 +151,10 @@ fn split_payload(output: &str) -> (Option<&str>, String) {
     };
     let after = start + START.len();
     match output.rfind(END).filter(|end| *end >= after) {
-        Some(end) => (Some(&output[after..end]), format!("{}{}", &output[..start], &output[end + END.len()..])),
+        Some(end) => (
+            Some(&output[after..end]),
+            format!("{}{}", &output[..start], &output[end + END.len()..]),
+        ),
         // Cut short, so nothing after the start is the user's...
         None => (None, output[..start].to_owned()),
     }
@@ -147,7 +175,9 @@ struct Report {
     ms: f64,
 }
 
-fn present<'de, D: serde::Deserializer<'de>>(value: D) -> Result<Option<serde_json::Value>, D::Error> {
+fn present<'de, D: serde::Deserializer<'de>>(
+    value: D,
+) -> Result<Option<serde_json::Value>, D::Error> {
     serde::Deserialize::deserialize(value).map(Some)
 }
 
@@ -166,19 +196,15 @@ fn compiled_output(stdout: &str, stderr: &str) -> Output {
     Output {
         raw: parts.join("\n"),
         envelope: report.map(|report| {
-            Envelope::from_json(&report.type_name, report.json, &report.debug, report.queries, report.ms)
+            Envelope::from_json(
+                &report.type_name,
+                report.json,
+                &report.debug,
+                report.queries,
+                report.ms,
+            )
         }),
     }
-}
-
-/// The part of a compiler's messages that's about the snippet, without the build's progress.
-fn compiler_errors(stderr: &str) -> String {
-    let first = stderr
-        .lines()
-        .position(|line| line.starts_with("error") || line.starts_with("# ") || line.contains(": error"))
-        .unwrap_or(0);
-
-    stderr.lines().skip(first).collect::<Vec<_>>().join("\n")
 }
 
 #[cfg(test)]
@@ -197,7 +223,10 @@ mod tests {
 
     #[test]
     fn a_payload_cut_short_is_dropped() {
-        assert_eq!(split_payload(&format!("a\n{START}{{\"x\"")), (None, "a\n".to_owned()));
+        assert_eq!(
+            split_payload(&format!("a\n{START}{{\"x\"")),
+            (None, "a\n".to_owned())
+        );
         assert_eq!(split_payload("plain"), (None, "plain".to_owned()));
     }
 
@@ -211,6 +240,9 @@ mod tests {
 
         assert_eq!(output.raw, "hello\n3\nINFO app: hi");
         let envelope = output.envelope.unwrap();
-        assert_eq!((envelope.meta.type_name.as_str(), envelope.queries.len()), ("i64", 1));
+        assert_eq!(
+            (envelope.meta.type_name.as_str(), envelope.queries.len()),
+            ("i64", 1)
+        );
     }
 }

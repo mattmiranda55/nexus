@@ -26,7 +26,10 @@ const STARTED: &str = "$__nexusStarted";
 const OPENING: &str = "<?php\n";
 
 pub(super) async fn run(project: &Path, code: &str, setting: Option<&str>) -> Output {
-    let from_env = laravel::config().section::<crate::config::Nexus>().php_path.clone();
+    let from_env = laravel::config()
+        .section::<crate::config::Nexus>()
+        .php_path
+        .clone();
     let php = match php::resolve(project, &[setting, from_env.as_deref()]) {
         Ok(php) => php,
         Err(error) => return Output::failed(error),
@@ -38,9 +41,18 @@ pub(super) async fn run(project: &Path, code: &str, setting: Option<&str>) -> Ou
         preamble(),
         script.code,
         emitter(),
-        if script.captured { format!("{RESULT};\n") } else { String::new() },
+        if script.captured {
+            format!("{RESULT};\n")
+        } else {
+            String::new()
+        },
     );
-    let done = process(&php, project).args(["artisan", "tinker"]).input(input.clone()).timeout(RUN_LIMIT).run().await;
+    let done = process(&php, project)
+        .args(["artisan", "tinker"])
+        .input(input.clone())
+        .timeout(RUN_LIMIT)
+        .run()
+        .await;
 
     match done {
         Ok(done) => read(&done.stdout, &done.stderr, &input, script.captured),
@@ -70,7 +82,8 @@ fn emitter() -> String {
 }
 
 fn read(stdout: &str, stderr: &str, input: &str, captured: bool) -> Output {
-    static OWN_NULL: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?:^|\r?\n)(?:> )?= null\s*$").expect("valid"));
+    static OWN_NULL: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"(?:^|\r?\n)(?:> )?= null\s*$").expect("valid"));
 
     let (payload, mut raw) = split_payload(stdout);
     let envelope: Option<Envelope> = payload.and_then(|payload| serde_json::from_str(payload).ok());
@@ -82,7 +95,10 @@ fn read(stdout: &str, stderr: &str, input: &str, captured: bool) -> Output {
         raw = format!("{}\n{stderr}", raw.trim_end_matches(['\r', '\n']));
     }
 
-    Output { raw: without_echo(&raw, input), envelope }
+    Output {
+        raw: without_echo(&raw, input),
+        envelope,
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -98,7 +114,10 @@ fn capture(code: &str) -> Script {
     let code = code.trim();
     let code = code.strip_prefix("<?php").unwrap_or(code).trim();
     if is_shell_command(code) {
-        return Script { code: code.to_owned(), captured: false };
+        return Script {
+            code: code.to_owned(),
+            captured: false,
+        };
     }
 
     // PsySH accepts a missing last semicolon only at the end of its input. It goes on a line of its
@@ -106,7 +125,10 @@ fn capture(code: &str) -> Script {
     [code.to_owned(), format!("{code}\n;")]
         .into_iter()
         .find_map(|candidate| rewrite(&candidate))
-        .unwrap_or_else(|| Script { code: code.to_owned(), captured: false })
+        .unwrap_or_else(|| Script {
+            code: code.to_owned(),
+            captured: false,
+        })
 }
 
 /// `None` when `code` doesn't parse.
@@ -118,15 +140,29 @@ fn rewrite(code: &str) -> Option<Script> {
         return None;
     }
 
-    let last = program.statements.iter().rfind(|statement| !matches!(statement, Statement::Noop(_)));
+    let last = program
+        .statements
+        .iter()
+        .rfind(|statement| !matches!(statement, Statement::Noop(_)));
     let Some(Statement::Expression(last)) = last else {
-        return Some(Script { code: code.to_owned(), captured: false });
+        return Some(Script {
+            code: code.to_owned(),
+            captured: false,
+        });
     };
     let range = last.expression.span().to_range_usize();
-    let (start, end) = (range.start.checked_sub(OPENING.len())?, range.end.checked_sub(OPENING.len())?);
+    let (start, end) = (
+        range.start.checked_sub(OPENING.len())?,
+        range.end.checked_sub(OPENING.len())?,
+    );
 
     Some(Script {
-        code: format!("{}{RESULT} = ({}){}", code.get(..start)?, code.get(start..end)?, code.get(end..)?),
+        code: format!(
+            "{}{RESULT} = ({}){}",
+            code.get(..start)?,
+            code.get(start..end)?,
+            code.get(end..)?
+        ),
         captured: true,
     })
 }
@@ -156,7 +192,11 @@ fn is_shell_command(code: &str) -> bool {
 /// starting on one last prompt. So exactly the lines that were sent are dropped, and everything
 /// after them is kept as it is, even when it looks like a prompt.
 fn without_echo(output: &str, input: &str) -> String {
-    let sent: Vec<&str> = input.lines().map(str::trim).filter(|line| !line.is_empty()).collect();
+    let sent: Vec<&str> = input
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect();
     // A lone \r is PsySH redrawing a long line it cut short, not the end of one...
     let output = output.replace("\r\n", "\n").replace('\r', "");
     let mut lines: Vec<&str> = output.split('\n').collect();
@@ -196,7 +236,11 @@ fn without_echo(output: &str, input: &str) -> String {
 
     let text = result.join("\n");
     let text = text.trim_matches('\n');
-    if text.is_empty() { "null".to_owned() } else { text.to_owned() }
+    if text.is_empty() {
+        "null".to_owned()
+    } else {
+        text.to_owned()
+    }
 }
 
 fn after_prompt(line: &str) -> Option<&str> {
@@ -224,12 +268,21 @@ mod tests {
     }
 
     fn left_alone(code: &str) {
-        assert_eq!(capture(code), Script { code: code.to_owned(), captured: false });
+        assert_eq!(
+            capture(code),
+            Script {
+                code: code.to_owned(),
+                captured: false
+            }
+        );
     }
 
     #[test]
     fn the_last_expression_is_assigned() {
-        assert_eq!(captured("$a = 40;\n$a + 2;"), "$a = 40;\n$__nexusResult = ($a + 2);");
+        assert_eq!(
+            captured("$a = 40;\n$a + 2;"),
+            "$a = 40;\n$__nexusResult = ($a + 2);"
+        );
         assert_eq!(
             captured("collect([1, 2])\n    ->map(fn ($x) => $x * 2);"),
             "$__nexusResult = (collect([1, 2])\n    ->map(fn ($x) => $x * 2));"
@@ -241,8 +294,14 @@ mod tests {
 
     #[test]
     fn a_missing_semicolon_is_added_where_a_comment_cannot_swallow_it() {
-        assert_eq!(captured("User::count()"), "$__nexusResult = (User::count())\n;");
-        assert_eq!(captured("2 + 3 // sum"), "$__nexusResult = (2 + 3) // sum\n;");
+        assert_eq!(
+            captured("User::count()"),
+            "$__nexusResult = (User::count())\n;"
+        );
+        assert_eq!(
+            captured("2 + 3 // sum"),
+            "$__nexusResult = (2 + 3) // sum\n;"
+        );
     }
 
     #[test]
@@ -264,10 +323,25 @@ mod tests {
 
     #[test]
     fn echoed_input_goes_and_printed_text_stays() {
-        assert_eq!(without_echo("> $a = 1;\n\n> echo 'hello';\n> hello", "$a = 1;\necho 'hello';"), "hello");
-        assert_eq!(without_echo("> echo \"> not input\";\n> > not input", "echo \"> not input\";"), "> not input");
         assert_eq!(
-            without_echo("> if (true) {\n.   $y = 1;\n. }\n> = null", "if (true) {\n  $y = 1;\n}"),
+            without_echo(
+                "> $a = 1;\n\n> echo 'hello';\n> hello",
+                "$a = 1;\necho 'hello';"
+            ),
+            "hello"
+        );
+        assert_eq!(
+            without_echo(
+                "> echo \"> not input\";\n> > not input",
+                "echo \"> not input\";"
+            ),
+            "> not input"
+        );
+        assert_eq!(
+            without_echo(
+                "> if (true) {\n.   $y = 1;\n. }\n> = null",
+                "if (true) {\n  $y = 1;\n}"
+            ),
             "null"
         );
         assert_eq!(without_echo("> 5;\r\n> = 5\r\n", "5;"), "5");
@@ -283,16 +357,27 @@ mod tests {
 
     #[test]
     fn values_lose_their_marker_and_keep_their_shape() {
-        assert_eq!(without_echo("> $x;\n> = [\n    10,\n    20,\n  ]", "$x;"), "[\n  10,\n  20,\n]");
         assert_eq!(
-            without_echo("> dump('hi'); $r = (7);\n> $r;\n> \"hi\" // eval()'d code:1\n\n= 7", "dump('hi'); $r = (7);\n$r;"),
+            without_echo("> $x;\n> = [\n    10,\n    20,\n  ]", "$x;"),
+            "[\n  10,\n  20,\n]"
+        );
+        assert_eq!(
+            without_echo(
+                "> dump('hi'); $r = (7);\n> $r;\n> \"hi\" // eval()'d code:1\n\n= 7",
+                "dump('hi'); $r = (7);\n$r;"
+            ),
             "\"hi\" // eval()'d code:1\n\n7"
         );
     }
 
     #[test]
     fn an_exception_does_not_show_our_own_null() {
-        let output = read("> throw new X;\n> X  boom.\n\n= null\n", "", "throw new X;", true);
+        let output = read(
+            "> throw new X;\n> X  boom.\n\n= null\n",
+            "",
+            "throw new X;",
+            true,
+        );
 
         assert!(output.envelope.is_none());
         assert_eq!(output.raw, "X  boom.");

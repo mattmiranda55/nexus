@@ -34,7 +34,11 @@ pub fn files(project: &Path) -> Vec<LogFile> {
         })
         .filter_map(|entry| {
             let metadata = entry.metadata().ok().filter(std::fs::Metadata::is_file)?;
-            Some(LogFile { path: entry.path(), size: metadata.len(), modified: metadata.modified().ok()? })
+            Some(LogFile {
+                path: entry.path(),
+                size: metadata.len(),
+                modified: metadata.modified().ok()?,
+            })
         })
         .collect();
     files.sort_by(|a, b| (b.modified, &b.path).cmp(&(a.modified, &a.path)));
@@ -43,7 +47,12 @@ pub fn files(project: &Path) -> Vec<LogFile> {
 }
 
 /// Up to `limit` of the newest entries at `level` or worse that contain `search`, oldest first.
-pub fn read_recent(file: &Path, level: Option<Level>, search: &str, limit: usize) -> io::Result<Vec<Entry>> {
+pub fn read_recent(
+    file: &Path,
+    level: Option<Level>,
+    search: &str,
+    limit: usize,
+) -> io::Result<Vec<Entry>> {
     let length = std::fs::metadata(file)?.len();
     let text = read_range(file, length.saturating_sub(SEARCHED), length)?;
     let mut entries = parse(from_first_header(&text, length > SEARCHED));
@@ -61,7 +70,10 @@ pub(super) fn from_first_header(text: &str, cut: bool) -> &str {
     let mut rest = text.split_once('\n').map_or("", |(_, rest)| rest);
     while !rest.is_empty() {
         let (line, after) = rest.split_once('\n').unwrap_or((rest, ""));
-        if parse(line).first().is_some_and(|entry| !entry.time.is_empty()) {
+        if parse(line)
+            .first()
+            .is_some_and(|entry| !entry.time.is_empty())
+        {
             return rest;
         }
         rest = after;
@@ -85,7 +97,12 @@ pub struct Mark(Option<(PathBuf, u64)>);
 
 impl Mark {
     pub fn now(project: &Path) -> Self {
-        Self(files(project).into_iter().next().map(|file| (file.path, file.size)))
+        Self(
+            files(project)
+                .into_iter()
+                .next()
+                .map(|file| (file.path, file.size)),
+        )
     }
 
     pub fn entries_since(&self, project: &Path) -> Vec<Entry> {
@@ -102,22 +119,32 @@ impl Mark {
             return Vec::new();
         }
 
-        read_range(&newest.path, from, newest.size.min(from + DELTA)).map_or_else(|_| Vec::new(), |text| parse(&text))
+        read_range(&newest.path, from, newest.size.min(from + DELTA))
+            .map_or_else(|_| Vec::new(), |text| parse(&text))
     }
 }
 
 /// Empties a log without replacing it, so the app that writes to it carries on.
 pub fn clear(file: &Path) -> io::Result<()> {
-    std::fs::OpenOptions::new().write(true).open(file)?.set_len(0)
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(file)?
+        .set_len(0)
 }
 
 /// Rust and Go projects log to the terminal alone by default. This adds the daily file to the
 /// channels in the project's `.env`, and returns whether that changed anything.
 pub fn enable_daily_file(project: &Path) -> io::Result<bool> {
     let Some(mut env) = EnvFile::open(project)? else {
-        return Err(io::Error::new(io::ErrorKind::NotFound, "The project has no .env file"));
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            "The project has no .env file",
+        ));
     };
-    let current = env.get("LOG_CHANNEL").filter(|value| !value.is_empty()).unwrap_or("stderr");
+    let current = env
+        .get("LOG_CHANNEL")
+        .filter(|value| !value.is_empty())
+        .unwrap_or("stderr");
     if current.split(',').any(|channel| channel.trim() == "daily") {
         return Ok(false);
     }
@@ -144,7 +171,12 @@ mod tests {
     fn write(path: &Path, text: &str, age: u64) {
         fs::write(path, text).unwrap();
         let time = SystemTime::now() - Duration::from_secs(age);
-        File::options().write(true).open(path).unwrap().set_modified(time).unwrap();
+        File::options()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_modified(time)
+            .unwrap();
     }
 
     #[test]
@@ -155,31 +187,63 @@ mod tests {
         write(&logs.join("laravel.2026-01-01.log"), "x", 90);
         write(&logs.join("worker.log"), "x", 0);
 
-        let names: Vec<_> =
-            files(dir.path()).iter().map(|file| file.path.file_name().unwrap().to_string_lossy().into_owned()).collect();
+        let names: Vec<_> = files(dir.path())
+            .iter()
+            .map(|file| {
+                file.path
+                    .file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .collect();
 
-        assert_eq!(names, ["laravel-2026-01-02.log", "laravel.log", "laravel.2026-01-01.log"]);
+        assert_eq!(
+            names,
+            [
+                "laravel-2026-01-02.log",
+                "laravel.log",
+                "laravel.2026-01-01.log"
+            ]
+        );
     }
 
     #[test]
     fn recent_entries_are_filtered_then_limited() {
         let (_dir, logs) = project();
         let log = logs.join("laravel.log");
-        let lines = [("ERROR", "a order"), ("INFO", "b order"), ("ERROR", "c order"), ("ERROR", "d"), ("CRITICAL", "e Order")];
-        let text: String =
-            lines.iter().map(|(level, message)| format!("[2026-01-01 00:00:00] local.{level}: {message}\n")).collect();
+        let lines = [
+            ("ERROR", "a order"),
+            ("INFO", "b order"),
+            ("ERROR", "c order"),
+            ("ERROR", "d"),
+            ("CRITICAL", "e Order"),
+        ];
+        let text: String = lines
+            .iter()
+            .map(|(level, message)| format!("[2026-01-01 00:00:00] local.{level}: {message}\n"))
+            .collect();
         fs::write(&log, text).unwrap();
 
         let found = read_recent(&log, Some(Level::Error), "order", 2).unwrap();
 
-        assert_eq!(found.iter().map(|entry| entry.message.as_str()).collect::<Vec<_>>(), ["c order", "e Order"]);
+        assert_eq!(
+            found
+                .iter()
+                .map(|entry| entry.message.as_str())
+                .collect::<Vec<_>>(),
+            ["c order", "e Order"]
+        );
     }
 
     #[test]
     fn text_cut_mid_entry_starts_at_the_next_one() {
         let text = "ace\n#1 /a.php(1)\n[2026-01-01 00:00:00] local.INFO: ok\nmore\n";
 
-        assert_eq!(from_first_header(text, true), "[2026-01-01 00:00:00] local.INFO: ok\nmore\n");
+        assert_eq!(
+            from_first_header(text, true),
+            "[2026-01-01 00:00:00] local.INFO: ok\nmore\n"
+        );
         assert_eq!(from_first_header(text, false), text);
         assert_eq!(from_first_header("plain\ntext\n", true), "plain\ntext\n");
     }
@@ -192,13 +256,24 @@ mod tests {
         let mark = Mark::now(dir.path());
         assert!(mark.entries_since(dir.path()).is_empty());
 
-        write(&log, "[2026-01-01 00:00:00] local.INFO: before\n[2026-01-01 00:00:01] local.INFO: after\n", 5);
+        write(
+            &log,
+            "[2026-01-01 00:00:00] local.INFO: before\n[2026-01-01 00:00:01] local.INFO: after\n",
+            5,
+        );
         assert_eq!(mark.entries_since(dir.path())[0].message, "after");
 
         write(&log, "", 0);
-        assert!(mark.entries_since(dir.path()).is_empty(), "a cleared log has nothing new");
+        assert!(
+            mark.entries_since(dir.path()).is_empty(),
+            "a cleared log has nothing new"
+        );
 
-        write(&logs.join("laravel-2026-01-02.log"), "[2026-01-02 00:00:00] local.INFO: tomorrow\n", 0);
+        write(
+            &logs.join("laravel-2026-01-02.log"),
+            "[2026-01-02 00:00:00] local.INFO: tomorrow\n",
+            0,
+        );
         fs::remove_file(&log).unwrap();
         assert_eq!(mark.entries_since(dir.path())[0].message, "tomorrow");
     }
@@ -213,6 +288,9 @@ mod tests {
         assert!(enable_daily_file(dir.path()).unwrap());
         assert!(!enable_daily_file(dir.path()).unwrap());
 
-        assert_eq!(fs::read_to_string(&env).unwrap(), "LOG_CHANNEL=stdout,daily\n");
+        assert_eq!(
+            fs::read_to_string(&env).unwrap(),
+            "LOG_CHANNEL=stdout,daily\n"
+        );
     }
 }

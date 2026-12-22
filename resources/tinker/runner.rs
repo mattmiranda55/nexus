@@ -89,6 +89,8 @@ fn main() -> ExitCode {
     let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
     runtime.block_on(async {
         let app = app::create();
+        // Kept until the end, when dropping it writes what's left...
+        let _logs = app.init_logging();
         if let Err(error) = app.boot().await {
             eprintln!("The application didn't boot: {error}");
             return ExitCode::FAILURE;

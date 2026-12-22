@@ -25,6 +25,7 @@ rune-kit = { git = "https://github.com/anomalyco/rune", rev = "853ea709c1686806f
 base64 = "0.22"
 flate2 = "1"
 futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
+htmd = "0.8"
 mago-allocator = "=1.59.0"
 mago-database = "=1.59.0"
 mago-span = "=1.59.0"

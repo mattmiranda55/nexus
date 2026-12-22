@@ -50,7 +50,10 @@ impl Editor {
 /// The path with forward slashes, a leading one even before a Windows drive, and everything else
 /// a URL gives a meaning to escaped.
 fn url_path(path: &str) -> String {
-    let path = path.strip_prefix(r"\\?\").unwrap_or(path).replace('\\', "/");
+    let path = path
+        .strip_prefix(r"\\?\")
+        .unwrap_or(path)
+        .replace('\\', "/");
     let drive = path.as_bytes().get(1) == Some(&b':') && path.as_bytes()[0].is_ascii_alphabetic();
     let mut url = String::from(if path.starts_with('/') { "" } else { "/" });
     for (index, byte) in path.bytes().enumerate() {
@@ -75,9 +78,18 @@ mod tests {
     fn each_editor_has_its_own_scheme() {
         let file = Path::new("/app/a b/Foo.php");
 
-        assert_eq!(Editor::Vscode.url(file, 7), "vscode://file/app/a%20b/Foo.php:7");
-        assert_eq!(Editor::Phpstorm.url(file, 7), "phpstorm://open?file=/app/a%20b/Foo.php&line=7");
-        assert_eq!(Editor::Sublime.url(file, 7), "subl://open?url=file:///app/a%20b/Foo.php&line=7");
+        assert_eq!(
+            Editor::Vscode.url(file, 7),
+            "vscode://file/app/a%20b/Foo.php:7"
+        );
+        assert_eq!(
+            Editor::Phpstorm.url(file, 7),
+            "phpstorm://open?file=/app/a%20b/Foo.php&line=7"
+        );
+        assert_eq!(
+            Editor::Sublime.url(file, 7),
+            "subl://open?url=file:///app/a%20b/Foo.php&line=7"
+        );
     }
 
     #[test]

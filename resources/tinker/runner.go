@@ -9,7 +9,7 @@ import nexusSync "sync"
 import nexusTime "time"
 import nexusBootstrap /* BOOTSTRAP */
 import nexusLaravel "go.laravel.com"
-import nexusConfig "go.laravel.com/config"
+import nexusConsole "go.laravel.com/console"
 import nexusDB "go.laravel.com/db"
 /* IMPORTS */
 
@@ -19,6 +19,7 @@ type nexusQuery struct {
 }
 
 var (
+	nexusApp     *nexusLaravel.App
 	nexusStarted nexusTime.Time
 	nexusLock    nexusSync.Mutex
 	nexusQueries = []nexusQuery{}
@@ -31,11 +32,11 @@ func main() {
 	}
 }
 
+// nexusRun runs the snippet as one of the application's commands, so it gets what those get: the
+// project's logger, its .env and a context that Ctrl+C cancels.
 func nexusRun() (err error) {
-	if err := nexusConfig.ReadEnv(nexusConfig.Root()).Export(); err != nil {
-		return err
-	}
 	options := nexusBootstrap.Options()
+	options.Commands = append(options.Commands[:len(options.Commands):len(options.Commands)], &nexusCommand{})
 	listener := options.QueryListener
 	options.QueryListener = func(ctx nexusContext.Context, query nexusDB.ExecutedQuery) {
 		nexusLock.Lock()
@@ -51,10 +52,21 @@ func nexusRun() (err error) {
 	}
 	defer app.Close()
 
-	ctx := app.Context(nexusContext.Background())
+	nexusApp = app
+	nexusOS.Args = []string{nexusOS.Args[0], nexusCommand{}.Name()}
+
+	return app.Run(nexusContext.Background())
+}
+
+type nexusCommand struct{}
+
+func (nexusCommand) Name() string        { return "nexus:tinker" }
+func (nexusCommand) Description() string { return "Run a snippet from Nexus" }
+
+func (nexusCommand) Run(ctx nexusContext.Context, _ *nexusConsole.Console) error {
 	nexusStarted = nexusTime.Now()
 
-	return nexusSnippet(ctx, app)
+	return nexusSnippet(ctx, nexusApp)
 }
 
 func nexusMilliseconds(duration nexusTime.Duration) float64 {

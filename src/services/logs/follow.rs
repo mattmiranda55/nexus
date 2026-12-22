@@ -15,7 +15,10 @@ const CHUNK: usize = 1024 * 1024;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Update {
     /// A log was found, or a newer one took over. Its recent text follows.
-    Opened { path: PathBuf, recent: String },
+    Opened {
+        path: PathBuf,
+        recent: String,
+    },
     /// The log was emptied or replaced.
     Reset,
     /// Whole lines that were appended.
@@ -75,7 +78,9 @@ pub async fn follow(project: PathBuf, mut send: impl FnMut(Update) -> bool) {
 async fn newest(project: &Path) -> Option<PathBuf> {
     let project = project.to_path_buf();
 
-    tokio::task::spawn_blocking(move || files(&project).into_iter().next().map(|file| file.path)).await.ok()?
+    tokio::task::spawn_blocking(move || files(&project).into_iter().next().map(|file| file.path))
+        .await
+        .ok()?
 }
 
 struct Open {
@@ -97,7 +102,14 @@ impl Open {
             let offset = length - (text.len() - whole) as u64;
             let recent = from_first_header(&text[..whole], length > BACKFILL).to_owned();
 
-            Some((Self { path, offset, partial: Vec::new() }, recent))
+            Some((
+                Self {
+                    path,
+                    offset,
+                    partial: Vec::new(),
+                },
+                recent,
+            ))
         })
         .await
         .ok()?
@@ -114,7 +126,8 @@ impl Open {
         if length > self.offset {
             let mut file = File::open(&self.path).await?;
             file.seek(SeekFrom::Start(self.offset)).await?;
-            let mut chunk = vec![0; CHUNK.min(usize::try_from(length - self.offset).unwrap_or(CHUNK))];
+            let mut chunk =
+                vec![0; CHUNK.min(usize::try_from(length - self.offset).unwrap_or(CHUNK))];
             let count = file.read(&mut chunk).await?;
             self.offset += count as u64;
             self.partial.extend_from_slice(&chunk[..count]);
@@ -140,16 +153,27 @@ mod tests {
 
     fn start(project: &Path) -> UnboundedReceiver<Update> {
         let (sender, receiver) = unbounded_channel();
-        tokio::spawn(follow(project.to_path_buf(), move |update| sender.send(update).is_ok()));
+        tokio::spawn(follow(project.to_path_buf(), move |update| {
+            sender.send(update).is_ok()
+        }));
         receiver
     }
 
     async fn next(updates: &mut UnboundedReceiver<Update>) -> Update {
-        tokio::time::timeout(Duration::from_secs(10), updates.recv()).await.expect("an update").unwrap()
+        tokio::time::timeout(Duration::from_secs(10), updates.recv())
+            .await
+            .expect("an update")
+            .unwrap()
     }
 
     fn append(path: &Path, text: &[u8]) {
-        fs::OpenOptions::new().append(true).create(true).open(path).unwrap().write_all(text).unwrap();
+        fs::OpenOptions::new()
+            .append(true)
+            .create(true)
+            .open(path)
+            .unwrap()
+            .write_all(text)
+            .unwrap();
     }
 
     #[tokio::test]
@@ -162,7 +186,13 @@ mod tests {
         fs::create_dir_all(&logs).unwrap();
         let first = logs.join("laravel-2026-01-01.log");
         append(&first, b"one\ntw");
-        assert_eq!(next(&mut updates).await, Update::Opened { path: first.clone(), recent: "one\n".into() });
+        assert_eq!(
+            next(&mut updates).await,
+            Update::Opened {
+                path: first.clone(),
+                recent: "one\n".into()
+            }
+        );
 
         // A character split between two writes arrives whole...
         append(&first, b"o \xc3");
@@ -176,6 +206,12 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(20)).await;
         let second = logs.join("laravel-2026-01-02.log");
         append(&second, b"tomorrow\n");
-        assert_eq!(next(&mut updates).await, Update::Opened { path: second, recent: "tomorrow\n".into() });
+        assert_eq!(
+            next(&mut updates).await,
+            Update::Opened {
+                path: second,
+                recent: "tomorrow\n".into()
+            }
+        );
     }
 }

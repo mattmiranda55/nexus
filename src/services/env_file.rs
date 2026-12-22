@@ -30,8 +30,9 @@ impl EnvFile {
     /// Like [`get`](Self::get), but `None` for blank and `null` values and ones that refer to
     /// another variable.
     pub fn literal(&self, key: &str) -> Option<&str> {
-        self.get(key)
-            .filter(|value| !value.is_empty() && !value.eq_ignore_ascii_case("null") && !value.contains("${"))
+        self.get(key).filter(|value| {
+            !value.is_empty() && !value.eq_ignore_ascii_case("null") && !value.contains("${")
+        })
     }
 
     /// Writes the values that are missing or different, and returns their keys.
@@ -57,7 +58,11 @@ fn assigned<'a>(line: &'a str, key: &str) -> Option<&'a str> {
 
 /// `contents` with `key` replaced in place, or appended, keeping the file's own line endings.
 fn with_value(contents: &str, key: &str, value: &str) -> String {
-    let ending = if contents.contains("\r\n") { "\r\n" } else { "\n" };
+    let ending = if contents.contains("\r\n") {
+        "\r\n"
+    } else {
+        "\n"
+    };
     let mut replaced = false;
     let mut result = String::with_capacity(contents.len() + key.len() + value.len() + 3);
     for line in contents.split_inclusive('\n') {
@@ -125,14 +130,21 @@ mod tests {
             .unwrap();
 
         assert_eq!(changed, ["MAIL_MAILER", "MAIL_PORT"]);
-        assert_eq!(on_disk(&dir), "APP=1\nMAIL_MAILER=smtp\nMAIL_HOST=127.0.0.1\nMAIL_PORT=1025\n");
+        assert_eq!(
+            on_disk(&dir),
+            "APP=1\nMAIL_MAILER=smtp\nMAIL_HOST=127.0.0.1\nMAIL_PORT=1025\n"
+        );
     }
 
     #[test]
     fn crlf_files_stay_crlf_and_compare_equal() {
         let (dir, mut env) = file("MAIL_MAILER=smtp\r\nX=1\r\n");
 
-        assert!(env.set(&[("MAIL_MAILER", "smtp".into())]).unwrap().is_empty());
+        assert!(
+            env.set(&[("MAIL_MAILER", "smtp".into())])
+                .unwrap()
+                .is_empty()
+        );
         env.set(&[("X", "2".into()), ("Y", "$3\\".into())]).unwrap();
 
         assert_eq!(on_disk(&dir), "MAIL_MAILER=smtp\r\nX=2\r\nY=$3\\\r\n");

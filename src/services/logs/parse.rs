@@ -19,7 +19,8 @@ macro_rules! regex {
 }
 
 static MONOLOG: LazyLock<Regex> = regex!(r"^\[(\d[^\]]*)\]\s+(?:([\w-]+)\.)?([A-Za-z]+):\s*(.*)$");
-static TRACING: LazyLock<Regex> = regex!(r"^(\d{4}-\d\d-\d\dT\S+)\s+(TRACE|DEBUG|INFO|WARN|ERROR)\s+(.*)$");
+static TRACING: LazyLock<Regex> =
+    regex!(r"^(\d{4}-\d\d-\d\dT\S+)\s+(TRACE|DEBUG|INFO|WARN|ERROR)\s+(.*)$");
 static SLOG: LazyLock<Regex> = regex!(r"^time=(\S+) level=([A-Z]+)(?:[+-]\d+)? msg=(.*)$");
 // Known limit: a path with a space in it isn't recognised...
 static FRAME: LazyLock<Regex> =
@@ -30,7 +31,10 @@ static FRAME: LazyLock<Regex> =
 pub fn frame(text: &str) -> Option<Frame> {
     let found = FRAME.captures(text)?;
 
-    Some(Frame { file: found[1].to_owned(), line: found[2].parse().ok()? })
+    Some(Frame {
+        file: found[1].to_owned(),
+        line: found[2].parse().ok()?,
+    })
 }
 
 /// Every entry in complete log text.
@@ -55,7 +59,12 @@ pub struct Accumulator {
 impl Accumulator {
     /// Keeps the newest `limit` entries.
     pub fn new(limit: usize) -> Self {
-        Self { entries: VecDeque::new(), pending: String::new(), limit, next_id: 0 }
+        Self {
+            entries: VecDeque::new(),
+            pending: String::new(),
+            limit,
+            next_id: 0,
+        }
     }
 
     pub fn entries(&self) -> &VecDeque<Entry> {
@@ -67,7 +76,9 @@ impl Accumulator {
         let first = self.next_id;
         self.pending.push_str(text);
         let pending = std::mem::take(&mut self.pending);
-        let (lines, rest) = pending.rsplit_once('\n').map_or(("", pending.as_str()), |(lines, rest)| (lines, rest));
+        let (lines, rest) = pending
+            .rsplit_once('\n')
+            .map_or(("", pending.as_str()), |(lines, rest)| (lines, rest));
         for line in lines.lines() {
             self.line(line);
         }
@@ -104,7 +115,10 @@ impl Accumulator {
             entry.details.push(line.to_owned());
             entry.frames.extend(frame(line));
         } else {
-            self.open(Entry { message: line.to_owned(), ..blank(Level::Info) });
+            self.open(Entry {
+                message: line.to_owned(),
+                ..blank(Level::Info)
+            });
         }
     }
 
@@ -144,7 +158,9 @@ fn header(line: &str) -> Option<Entry> {
     if let Some(found) = MONOLOG.captures(line) {
         return Some(Entry {
             time: found[1].to_owned(),
-            source: found.get(2).map_or_else(String::new, |env| env.as_str().to_owned()),
+            source: found
+                .get(2)
+                .map_or_else(String::new, |env| env.as_str().to_owned()),
             message: found[4].to_owned(),
             ..blank(Level::from_name(&found[3])?)
         });
@@ -155,7 +171,11 @@ fn header(line: &str) -> Option<Entry> {
             time: found[1].to_owned(),
             source: target.to_owned(),
             message: message.to_owned(),
-            details: if spans.is_empty() { Vec::new() } else { vec![spans.to_owned()] },
+            details: if spans.is_empty() {
+                Vec::new()
+            } else {
+                vec![spans.to_owned()]
+            },
             ..blank(Level::from_name(&found[2])?)
         });
     }
@@ -201,14 +221,28 @@ fn tracing_parts(text: &str) -> (&str, &str, &str) {
                 }
             }
             Some(b':') if bytes.get(end + 1) == Some(&b' ') => {
-                return (text[..spans].trim_end_matches([':', ' ']), &text[start..end], &text[end + 2..]);
+                return (
+                    text[..spans].trim_end_matches([':', ' ']),
+                    &text[start..end],
+                    &text[end + 2..],
+                );
             }
             Some(b':') => {}
-            _ => return (text[..spans].trim_end_matches([':', ' ']), "", &text[start..]),
+            _ => {
+                return (
+                    text[..spans].trim_end_matches([':', ' ']),
+                    "",
+                    &text[start..],
+                );
+            }
         }
         end += 1;
         spans = end;
-        start = if bytes.get(end) == Some(&b' ') { end + 1 } else { end };
+        start = if bytes.get(end) == Some(&b' ') {
+            end + 1
+        } else {
+            end
+        };
     }
 }
 
@@ -288,7 +322,13 @@ fn json(line: &str) -> Option<Entry> {
         json_field(&mut details, key, value);
     }
 
-    Some(Entry { time, source, message, details, ..blank(level) })
+    Some(Entry {
+        time,
+        source,
+        message,
+        details,
+        ..blank(level)
+    })
 }
 
 fn json_field(details: &mut Vec<String>, key: &str, value: &Value) {
@@ -315,7 +355,10 @@ mod tests {
     }
 
     fn at(file: &str, line: u32) -> Frame {
-        Frame { file: file.into(), line }
+        Frame {
+            file: file.into(),
+            line,
+        }
     }
 
     #[test]
@@ -327,11 +370,24 @@ mod tests {
         );
 
         assert_eq!(entries.len(), 2);
-        assert_eq!((entries[0].level, entries[0].source.as_str()), (Level::Error, "local"));
+        assert_eq!(
+            (entries[0].level, entries[0].source.as_str()),
+            (Level::Error, "local")
+        );
         assert_eq!(entries[0].message, "Boom");
         assert_eq!(entries[0].details.len(), 4);
-        assert_eq!(entries[0].frames, [at("/app/foo.php", 12), at(r"C:\app\baz.php", 34), at("/a/b.php", 7)]);
-        assert_eq!((entries[1].level, entries[1].message.as_str()), (Level::Info, "Recovered"));
+        assert_eq!(
+            entries[0].frames,
+            [
+                at("/app/foo.php", 12),
+                at(r"C:\app\baz.php", 34),
+                at("/a/b.php", 7)
+            ]
+        );
+        assert_eq!(
+            (entries[1].level, entries[1].message.as_str()),
+            (Level::Info, "Recovered")
+        );
     }
 
     #[test]
@@ -341,18 +397,33 @@ mod tests {
              No such file type=\"core::io::error::Error\" location=src/http/reports.rs:42:31\n",
         );
 
-        assert_eq!((entry.level, entry.source.as_str()), (Level::Error, "laravel::errors"));
+        assert_eq!(
+            (entry.level, entry.source.as_str()),
+            (Level::Error, "laravel::errors")
+        );
         assert_eq!(entry.time, "2026-11-25T15:02:58.476885Z");
         assert!(entry.message.starts_with("No such file type="));
-        assert_eq!(entry.details, ["request{id=4b method=GET path=/u/1 route=\"/u/{user}\"}"]);
+        assert_eq!(
+            entry.details,
+            ["request{id=4b method=GET path=/u/1 route=\"/u/{user}\"}"]
+        );
         assert_eq!(entry.frames, [at("src/http/reports.rs", 42)]);
     }
 
     #[test]
     fn tracing_targets_are_found_without_spans_and_behind_several() {
-        assert_eq!(tracing_parts("app::users: Looking up: x"), ("", "app::users", "Looking up: x"));
-        assert_eq!(tracing_parts("job{id=1}:step{n=2}: app: go"), ("job{id=1}:step{n=2}", "app", "go"));
-        assert_eq!(tracing_parts("request{route=/u/{user}}: app: go"), ("request{route=/u/{user}}", "app", "go"));
+        assert_eq!(
+            tracing_parts("app::users: Looking up: x"),
+            ("", "app::users", "Looking up: x")
+        );
+        assert_eq!(
+            tracing_parts("job{id=1}:step{n=2}: app: go"),
+            ("job{id=1}:step{n=2}", "app", "go")
+        );
+        assert_eq!(
+            tracing_parts("request{route=/u/{user}}: app: go"),
+            ("request{route=/u/{user}}", "app", "go")
+        );
         assert_eq!(tracing_parts("no target here"), ("", "", "no target here"));
     }
 
@@ -363,10 +434,19 @@ mod tests {
              location=/srv/app/reports.go:27 stack=\"goroutine 34 [running]:\\nmain.x()\\n\\t/srv/app/main.go:9 +0x1d\\n\" id=0b\n",
         );
 
-        assert_eq!((entry.level, entry.message.as_str()), (Level::Error, "panic: index out of range"));
-        assert_eq!(entry.details[..3], ["method=GET", "location=/srv/app/reports.go:27", "stack:"]);
+        assert_eq!(
+            (entry.level, entry.message.as_str()),
+            (Level::Error, "panic: index out of range")
+        );
+        assert_eq!(
+            entry.details[..3],
+            ["method=GET", "location=/srv/app/reports.go:27", "stack:"]
+        );
         assert_eq!(entry.details.last().unwrap(), "id=0b");
-        assert_eq!(entry.frames, [at("/srv/app/reports.go", 27), at("/srv/app/main.go", 9)]);
+        assert_eq!(
+            entry.frames,
+            [at("/srv/app/reports.go", 27), at("/srv/app/main.go", 9)]
+        );
     }
 
     #[test]
@@ -380,7 +460,10 @@ mod tests {
         let php = one(
             r#"{"message":"hi","context":[],"level":200,"level_name":"INFO","channel":"local","datetime":"2026-01-01T00:00:00Z","extra":[]}"#,
         );
-        assert_eq!((php.level, php.source.as_str(), php.time.as_str()), (Level::Info, "local", "2026-01-01T00:00:00Z"));
+        assert_eq!(
+            (php.level, php.source.as_str(), php.time.as_str()),
+            (Level::Info, "local", "2026-01-01T00:00:00Z")
+        );
         assert!(php.details.is_empty());
     }
 
@@ -393,7 +476,11 @@ mod tests {
         log.push("OR: Boom\r");
         log.push("\n[2026-07-19 12:00:01] local.INFO: Two\r\n");
 
-        let messages: Vec<_> = log.entries().iter().map(|entry| entry.message.as_str()).collect();
+        let messages: Vec<_> = log
+            .entries()
+            .iter()
+            .map(|entry| entry.message.as_str())
+            .collect();
         assert_eq!(messages, ["Boom", "Two"]);
     }
 
@@ -401,11 +488,24 @@ mod tests {
     fn old_entries_are_dropped_and_ids_stay_with_their_entry() {
         let mut log = Accumulator::new(2);
         for n in 0..4 {
-            assert_eq!(log.push(&format!("[2026-07-19 12:00:0{n}] local.INFO: {n}\n")), n);
+            assert_eq!(
+                log.push(&format!("[2026-07-19 12:00:0{n}] local.INFO: {n}\n")),
+                n
+            );
         }
 
-        assert_eq!(log.entries().iter().map(|entry| entry.id).collect::<Vec<_>>(), [2, 3]);
-        assert_eq!(log.push("#0 /app/foo.php(12): bar()\n"), 4, "a continuation opens nothing");
+        assert_eq!(
+            log.entries()
+                .iter()
+                .map(|entry| entry.id)
+                .collect::<Vec<_>>(),
+            [2, 3]
+        );
+        assert_eq!(
+            log.push("#0 /app/foo.php(12): bar()\n"),
+            4,
+            "a continuation opens nothing"
+        );
         assert_eq!(log.entries()[1].frames.len(), 1);
     }
 

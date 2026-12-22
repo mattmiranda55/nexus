@@ -20,13 +20,24 @@ const PACKAGE: &str = "nexus_tinker";
 /// The compiler's complaint when the last expression is a call that returns nothing.
 const NO_VALUE: &str = "used as value";
 
-pub(super) async fn run(project: &Path, code: &str, progress: &(impl Fn(Stage) + Send + Sync)) -> Output {
+pub(super) async fn run(
+    project: &Path,
+    code: &str,
+    progress: &(impl Fn(Stage) + Send + Sync),
+) -> Output {
     let Some(go) = tools::find("go") else {
-        return Output::failed("Couldn't find go. Install it from https://go.dev/dl to run code in a Go project.");
+        return Output::failed(
+            "Couldn't find go. Install it from https://go.dev/dl to run code in a Go project.",
+        );
     };
 
     progress(Stage::Building("Compiling".into()));
-    let snippet = Snippet { go, project, code, directory: laravel::config().app.storage_path("tinker").join("go") };
+    let snippet = Snippet {
+        go,
+        project,
+        code,
+        directory: laravel::config().app.storage_path("tinker").join("go"),
+    };
     let built = match snippet.build(false).await {
         Err(output) if output.raw.contains(NO_VALUE) => snippet.build(true).await,
         built => built,
@@ -54,8 +65,12 @@ struct Snippet<'a> {
 impl Snippet<'_> {
     /// Compiles the snippet and returns the program.
     async fn build(&self, no_value: bool) -> Result<PathBuf, Output> {
-        let failed = |message: String| Output { raw: message, envelope: None };
-        let module = module(self.project).ok_or_else(|| failed("go.mod doesn't name a module".into()))?;
+        let failed = |message: String| Output {
+            raw: message,
+            envelope: None,
+        };
+        let module =
+            module(self.project).ok_or_else(|| failed("go.mod doesn't name a module".into()))?;
         let file = |name: &str| self.directory.join(name);
         std::fs::create_dir_all(&self.directory)
             .and_then(|()| std::fs::write(file("rewrite.go"), REWRITER))
@@ -73,7 +88,14 @@ impl Snippet<'_> {
             .await
             .map_err(Output::failed)?;
         if !rewritten.ok {
-            return Err(failed(rewritten.stderr.trim_end().trim_end_matches("exit status 1").trim_end().to_owned()));
+            return Err(failed(
+                rewritten
+                    .stderr
+                    .trim_end()
+                    .trim_end_matches("exit status 1")
+                    .trim_end()
+                    .to_owned(),
+            ));
         }
 
         let source = self.project.join(PACKAGE).join("main.go");
@@ -105,12 +127,20 @@ fn module(project: &Path) -> Option<String> {
 
     text.lines()
         .find_map(|line| line.trim().strip_prefix("module "))
-        .map(|name| name.split("//").next().unwrap_or(name).trim().trim_matches('"').to_owned())
+        .map(|name| {
+            name.split("//")
+                .next()
+                .unwrap_or(name)
+                .trim()
+                .trim_matches('"')
+                .to_owned()
+        })
 }
 
 /// The compiler's errors, without the names of files that aren't there.
 fn errors(stderr: &str) -> String {
-    static SNIPPET: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^.*[/\\](tinker:\d+)").expect("valid"));
+    static SNIPPET: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"^.*[/\\](tinker:\d+)").expect("valid"));
 
     stderr
         .lines()
@@ -127,7 +157,11 @@ mod tests {
     #[test]
     fn the_module_is_read_from_go_mod() {
         let dir = tempfile::tempdir().unwrap();
-        std::fs::write(dir.path().join("go.mod"), "// shop\nmodule example.com/shop // it\n\ngo 1.27\n").unwrap();
+        std::fs::write(
+            dir.path().join("go.mod"),
+            "// shop\nmodule example.com/shop // it\n\ngo 1.27\n",
+        )
+        .unwrap();
 
         assert_eq!(module(dir.path()).as_deref(), Some("example.com/shop"));
     }
@@ -138,6 +172,9 @@ mod tests {
             errors("# app/nexus_tinker\n../data/tinker/go/tinker:2: undefined: x\n"),
             "tinker:2: undefined: x"
         );
-        assert_eq!(errors(r"C:\data\tinker:2: undefined: x"), "tinker:2: undefined: x");
+        assert_eq!(
+            errors(r"C:\data\tinker:2: undefined: x"),
+            "tinker:2: undefined: x"
+        );
     }
 }

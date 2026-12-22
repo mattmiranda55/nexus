@@ -29,14 +29,20 @@ fn search_path() -> Vec<PathBuf> {
 
     let mut extra = Vec::new();
     if let Some(home) = paths::home() {
-        extra.extend([home.join(".cargo/bin"), home.join("go/bin"), home.join(".local/bin")]);
+        extra.extend([
+            home.join(".cargo/bin"),
+            home.join("go/bin"),
+            home.join(".local/bin"),
+        ]);
     }
     if cfg!(windows) {
         if let Some(programs) = env::var_os("ProgramFiles") {
             extra.push(PathBuf::from(programs).join("Go").join("bin"));
         }
     } else {
-        extra.extend(["/opt/homebrew/bin", "/usr/local/bin", "/usr/local/go/bin"].map(PathBuf::from));
+        extra.extend(
+            ["/opt/homebrew/bin", "/usr/local/bin", "/usr/local/go/bin"].map(PathBuf::from),
+        );
     }
     for directory in extra {
         if !directories.contains(&directory) {
@@ -54,7 +60,9 @@ pub fn executables(base: &Path) -> Vec<PathBuf> {
         return vec![base.to_path_buf()];
     }
 
-    ["exe", "bat", "cmd"].map(|extension| base.with_extension(extension)).to_vec()
+    ["exe", "bat", "cmd"]
+        .map(|extension| base.with_extension(extension))
+        .to_vec()
 }
 
 /// What a project's process must not inherit from Nexus.
@@ -76,7 +84,13 @@ pub fn foreign_variables() -> Vec<String> {
         "APP_EVENTS_CACHE",
         "LARAVEL_STORAGE_PATH",
     ];
-    const PREFIXES: [&str; 5] = ["NEXUS_", "CARGO_PKG_", "CARGO_MANIFEST_", "CARGO_BIN_", "RUST_RECURSION_"];
+    const PREFIXES: [&str; 5] = [
+        "NEXUS_",
+        "CARGO_PKG_",
+        "CARGO_MANIFEST_",
+        "CARGO_BIN_",
+        "RUST_RECURSION_",
+    ];
 
     LARAVEL
         .into_iter()

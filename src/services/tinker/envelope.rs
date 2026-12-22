@@ -92,13 +92,30 @@ pub struct Query {
 }
 
 impl Envelope {
-    pub fn from_json(type_name: &str, json: Option<Value>, debug: &str, queries: Vec<Query>, ms: f64) -> Self {
+    pub fn from_json(
+        type_name: &str,
+        json: Option<Value>,
+        debug: &str,
+        queries: Vec<Query>,
+        ms: f64,
+    ) -> Self {
         let type_name = short_type(type_name);
         let (preview, mut root) = match &json {
             Some(value) => (preview(value), node(value, 0)),
             None => {
-                let text = if debug.is_empty() { type_name.clone() } else { shortened(debug.lines().next().unwrap_or(""), 120) };
-                (text.clone(), Node { kind: Kind::Opaque, preview: Some(text), ..Node::default() })
+                let text = if debug.is_empty() {
+                    type_name.clone()
+                } else {
+                    shortened(debug.lines().next().unwrap_or(""), 120)
+                };
+                (
+                    text.clone(),
+                    Node {
+                        kind: Kind::Opaque,
+                        preview: Some(text),
+                        ..Node::default()
+                    },
+                )
             }
         };
         if matches!(root.kind, Kind::Assoc | Kind::List) {
@@ -118,7 +135,7 @@ impl Envelope {
 /// `alloc::vec::Vec<app::models::user::User>` as `Vec<User>`.
 fn short_type(name: &str) -> String {
     let mut short = String::with_capacity(name.len());
-    for part in name.split_inclusive(|c: char| !(c.is_alphanumeric() || c == '_' || c == ':')) {
+    for part in name.split_inclusive(|c: char| !(c.is_alphanumeric() || "_:{}".contains(c))) {
         short.push_str(part.rsplit_once("::").map_or(part, |(_, last)| last));
     }
 
@@ -143,13 +160,22 @@ fn preview(value: &Value) -> String {
 
 fn node(value: &Value, depth: usize) -> Node {
     let container = |kind, count: usize, entries: &mut dyn Iterator<Item = (String, &Value)>| {
-        let mut container = Node { kind, count, ..Node::default() };
+        let mut container = Node {
+            kind,
+            count,
+            ..Node::default()
+        };
         if depth >= MAX_DEPTH {
             container.collapsed = true;
             container.preview = Some(preview(value));
         } else {
-            container.entries =
-                entries.take(MAX_CHILDREN).map(|(key, value)| Entry { key, node: node(value, depth + 1) }).collect();
+            container.entries = entries
+                .take(MAX_CHILDREN)
+                .map(|(key, value)| Entry {
+                    key,
+                    node: node(value, depth + 1),
+                })
+                .collect();
             container.truncated = count > MAX_CHILDREN;
         }
         container
@@ -157,8 +183,16 @@ fn node(value: &Value, depth: usize) -> Node {
 
     match value {
         Value::Null => Node::default(),
-        Value::Bool(_) => Node { kind: Kind::Bool, value: value.clone(), ..Node::default() },
-        Value::Number(_) => Node { kind: Kind::Number, value: value.clone(), ..Node::default() },
+        Value::Bool(_) => Node {
+            kind: Kind::Bool,
+            value: value.clone(),
+            ..Node::default()
+        },
+        Value::Number(_) => Node {
+            kind: Kind::Number,
+            value: value.clone(),
+            ..Node::default()
+        },
         Value::String(text) => {
             let length = text.chars().count();
             Node {
@@ -172,18 +206,26 @@ fn node(value: &Value, depth: usize) -> Node {
         Value::Array(items) => container(
             Kind::List,
             items.len(),
-            &mut items.iter().enumerate().map(|(index, item)| (index.to_string(), item)),
+            &mut items
+                .iter()
+                .enumerate()
+                .map(|(index, item)| (index.to_string(), item)),
         ),
-        Value::Object(fields) => {
-            container(Kind::Assoc, fields.len(), &mut fields.iter().map(|(key, item)| (key.clone(), item)))
-        }
+        Value::Object(fields) => container(
+            Kind::Assoc,
+            fields.len(),
+            &mut fields.iter().map(|(key, item)| (key.clone(), item)),
+        ),
     }
 }
 
 /// The rows of a list of records, or `None` for anything else.
 fn table(value: &Value) -> Option<Table> {
     let items = value.as_array().filter(|items| !items.is_empty())?;
-    let records = items.iter().map(Value::as_object).collect::<Option<Vec<_>>>()?;
+    let records = items
+        .iter()
+        .map(Value::as_object)
+        .collect::<Option<Vec<_>>>()?;
     let shown = &records[..records.len().min(MAX_ROWS)];
 
     let mut columns: Vec<String> = Vec::new();
@@ -199,14 +241,20 @@ fn table(value: &Value) -> Option<Table> {
                 .iter()
                 .map(|column| match record.get(column) {
                     None => Value::Null,
-                    Some(nested @ (Value::Array(_) | Value::Object(_))) => Value::String(preview(nested)),
+                    Some(nested @ (Value::Array(_) | Value::Object(_))) => {
+                        Value::String(preview(nested))
+                    }
                     Some(value) => value.clone(),
                 })
                 .collect()
         })
         .collect();
 
-    Some(Table { columns, rows, count: records.len() })
+    Some(Table {
+        columns,
+        rows,
+        count: records.len(),
+    })
 }
 
 #[cfg(test)]
@@ -230,12 +278,24 @@ mod tests {
         assert_eq!(envelope.root.class.as_deref(), Some("Vec<User>"));
         let table = envelope.table.unwrap();
         assert_eq!(table.columns, ["id", "tags", "name"]);
-        assert_eq!(table.rows, [[json!(1), json!("list[1]"), json!(null)], [json!(2), json!(null), json!("Bo")]]);
+        assert_eq!(
+            table.rows,
+            [
+                [json!(1), json!("list[1]"), json!(null)],
+                [json!(2), json!(null), json!("Bo")]
+            ]
+        );
     }
 
     #[test]
     fn scalars_lists_of_scalars_and_nothing_are_not() {
-        for value in [json!(3), json!([1, 2]), json!([]), json!(null), json!({"a": 1})] {
+        for value in [
+            json!(3),
+            json!([1, 2]),
+            json!([]),
+            json!(null),
+            json!({"a": 1}),
+        ] {
             assert!(of("x", value).table.is_none());
         }
     }
@@ -244,7 +304,10 @@ mod tests {
     fn big_values_are_cut_and_say_so() {
         let many = of("x", Value::Array(vec![json!({"a": 1}); 600]));
         assert_eq!((many.root.entries.len(), many.root.truncated), (200, true));
-        assert_eq!(many.table.map(|table| (table.rows.len(), table.count)), Some((500, 600)));
+        assert_eq!(
+            many.table.map(|table| (table.rows.len(), table.count)),
+            Some((500, 600))
+        );
 
         let long = of("x", json!("é".repeat(20_001))).root;
         assert_eq!((long.length, long.truncated), (20_001, true));
@@ -259,14 +322,22 @@ mod tests {
 
     #[test]
     fn a_value_without_json_shows_its_debug_text() {
-        let envelope = Envelope::from_json("app::Secret", None, "Secret { .. }\nmore", Vec::new(), 1.0);
+        let envelope =
+            Envelope::from_json("app::Secret", None, "Secret { .. }\nmore", Vec::new(), 1.0);
 
-        assert_eq!((envelope.meta.preview.as_str(), envelope.root.kind), ("Secret { .. }", Kind::Opaque));
+        assert_eq!(
+            (envelope.meta.preview.as_str(), envelope.root.kind),
+            ("Secret { .. }", Kind::Opaque)
+        );
     }
 
     #[test]
     fn type_names_lose_their_paths_everywhere() {
-        assert_eq!(short_type("core::option::Option<(i64, a::b::C)>"), "Option<(i64, C)>");
+        assert_eq!(
+            short_type("core::option::Option<(i64, a::b::C)>"),
+            "Option<(i64, C)>"
+        );
         assert_eq!(short_type("[]models.User"), "[]models.User");
+        assert_eq!(short_type("app::run::{{closure}}::Shown"), "Shown");
     }
 }

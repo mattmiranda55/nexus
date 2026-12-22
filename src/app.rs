@@ -31,7 +31,10 @@ pub fn configure_in(data: &Path) -> ApplicationBuilder {
         ("APP_NAME".to_owned(), "Nexus".to_owned()),
         ("APP_ENV".to_owned(), "local".to_owned()),
         ("APP_DEBUG".to_owned(), "false".to_owned()),
-        ("APP_BASE_PATH".to_owned(), data.to_string_lossy().into_owned()),
+        (
+            "APP_BASE_PATH".to_owned(),
+            data.to_string_lossy().into_owned(),
+        ),
         // Never the terminal: `mcp:serve` speaks JSON-RPC on stdout...
         ("LOG_CHANNEL".to_owned(), "daily".to_owned()),
         ("LOG_LEVEL".to_owned(), "info".to_owned()),
@@ -39,7 +42,10 @@ pub fn configure_in(data: &Path) -> ApplicationBuilder {
         ("QUEUE_CONNECTION".to_owned(), "sync".to_owned()),
         ("OTEL_SDK_DISABLED".to_owned(), "true".to_owned()),
         ("DB_CONNECTION".to_owned(), "sqlite".to_owned()),
-        ("DATABASE_URL".to_owned(), database_url(&data.join("database/nexus.sqlite"))),
+        (
+            "DATABASE_URL".to_owned(),
+            database_url(&data.join("database/nexus.sqlite")),
+        ),
     ];
     vars.extend(std::env::vars().filter(|(key, _)| key.starts_with("NEXUS_")));
 
@@ -78,6 +84,9 @@ mod tests {
 
     #[test]
     fn windows_paths_use_forward_slashes() {
-        assert!(database_url(Path::new(r"C:\Users\me\n.sqlite")).starts_with("sqlite://C:/Users/me/n.sqlite?"));
+        assert!(
+            database_url(Path::new(r"C:\Users\me\n.sqlite"))
+                .starts_with("sqlite://C:/Users/me/n.sqlite?")
+        );
     }
 }

@@ -110,7 +110,12 @@ impl Entry {
 
     /// The entry as text, for the clipboard.
     pub fn text(&self) -> String {
-        let mut text = format!("[{}] {}: {}", self.time, self.level.name().to_uppercase(), self.message);
+        let mut text = format!(
+            "[{}] {}: {}",
+            self.time,
+            self.level.name().to_uppercase(),
+            self.message
+        );
         for line in &self.details {
             text.push('\n');
             text.push_str(line);
@@ -130,9 +135,17 @@ pub struct TimeWindow {
 
 impl TimeWindow {
     pub fn of(entries: &[Entry]) -> Option<Self> {
-        let times = || entries.iter().map(|entry| &entry.time).filter(|time| !time.is_empty());
+        let times = || {
+            entries
+                .iter()
+                .map(|entry| &entry.time)
+                .filter(|time| !time.is_empty())
+        };
 
-        Some(Self { from: times().min()?.clone(), to: times().max()?.clone() })
+        Some(Self {
+            from: times().min()?.clone(),
+            to: times().max()?.clone(),
+        })
     }
 
     pub fn contains(&self, entry: &Entry) -> bool {

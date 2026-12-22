@@ -17,8 +17,19 @@ pub struct Run {
 }
 
 impl Run {
-    pub async fn record(project_id: i64, code: String, ok: bool, duration_ms: i64) -> laravel::Result<()> {
-        create!(Run { project_id, code, ok, duration_ms }).await?;
+    pub async fn record(
+        project_id: i64,
+        code: String,
+        ok: bool,
+        duration_ms: i64,
+    ) -> laravel::Result<()> {
+        create!(Run {
+            project_id,
+            code,
+            ok,
+            duration_ms
+        })
+        .await?;
 
         let oldest_kept = Self::query()
             .filter(Self::project_id.eq(project_id))
@@ -47,7 +58,10 @@ impl Run {
     }
 
     pub async fn clear(project_id: i64) -> laravel::Result<()> {
-        Self::query().filter(Self::project_id.eq(project_id)).delete().await?;
+        Self::query()
+            .filter(Self::project_id.eq(project_id))
+            .delete()
+            .await?;
 
         Ok(())
     }
