@@ -39,7 +39,6 @@ jobs:
 
   # Unsigned installers, for master, version tags and runs started by hand.
   package:
-    needs: check
     if: github.event_name != 'pull_request' && (github.ref == 'refs/heads/master' || github.ref == 'refs/heads/claude/nifty-dirac-dcn0d4' || github.ref_type == 'tag' || github.event_name == 'workflow_dispatch')
     name: Package (${{ matrix.name }})
     strategy:
@@ -80,7 +79,7 @@ jobs:
 
   # A version tag gets a draft release, for a person to look over and publish.
   release:
-    needs: package
+    needs: [check, package]
     if: github.ref_type == 'tag' && startsWith(github.ref_name, 'v')
     runs-on: ubuntu-latest
     permissions:
