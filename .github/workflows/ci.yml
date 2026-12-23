@@ -43,23 +43,42 @@ jobs:
           name: nexus-${{ runner.os }}
           path: nexus
           if-no-files-found: error
-      # Blood has no compiler for Windows to download yet, so the program is compiled to LLVM's
-      # language here and to machine code there.
-      - name: Compile for Windows
-        if: runner.os == 'Linux'
+
+  # Blood has no compiler for Windows to download yet, so the program is compiled to LLVM's language
+  # on Linux and to machine code on Windows.
+  windows-ir:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.fork
+    name: Compile for Windows
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+      - run: scripts/install-blood
+      - run: |
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+          echo "BLOOD_CC=$PWD/scripts/cc-linux" >> "$GITHUB_ENV"
+          echo "CLANG=clang-19" >> "$GITHUB_ENV"
+      - run: blood pkg fetch
+      - run: blood build app --emit-ir --target x86_64-pc-windows-msvc -o windows
+      # The script it writes to link the program forgets the libraries of packages (anomalyco/blood#2276):
+      # these are the ones `ui` and `ui.desktop` name, and Clang's own.
+      - name: Name the libraries the window needs
         run: |
-          blood build app --emit-ir --target x86_64-pc-windows-msvc -o windows
-          tar -czf windows.tar.gz windows
+          libs=""
+          for lib in d3d12 dxgi dwrite dcomp dwmapi imm32 ole32 oleaut32 dxguid user32 gdi32 shell32 uuid; do
+            libs="$libs'-l$lib', "
+          done
+          sed -i "s/\$sysLibs = @(/&(\& \$cc '--rtlib=compiler-rt' '--print-libgcc-file-name'), $libs/" windows/bootstrap.ps1
+          grep "print-libgcc-file-name.*'-luuid'" windows/bootstrap.ps1
+      - run: tar -czf windows.tar.gz windows
       - uses: actions/upload-artifact@v7
-        if: runner.os == 'Linux'
         with:
           name: windows-ir
           path: windows.tar.gz
           retention-days: 1
 
   windows:
-    needs: check
-    if: ${{ !cancelled() }}
+    needs: windows-ir
     name: Build (windows-latest)
     runs-on: windows-latest
     timeout-minutes: 45

@@ -86,4 +86,4 @@ It knows nothing of the window; its tests and the MCP server use it too. State i
 
 ### CI
 
-`.github/workflows/ci.yml` tests and builds on Linux and macOS. Blood has no compiler for Windows to download, so the Linux job compiles for Windows as far as LLVM's language and a Windows job finishes, runs its commands and keeps the program. No tests run on Windows.
+`.github/workflows/ci.yml` tests and builds on Linux and macOS. Blood has no compiler for Windows to download, so one job on Linux compiles for Windows as far as LLVM's language, and a Windows job finishes, runs its commands and keeps the program. When `ui` gains a system library, add it to the list there. No tests run on Windows.
