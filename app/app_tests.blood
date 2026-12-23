@@ -192,3 +192,26 @@ test "jobs reach the database in order" {
         assert nexus.store.project(1)? is .Some(p) && p.scratch == .Some("two")
     }
 }
+
+test "the window buttons of macOS have room" {
+    let s = with_projects(1)
+    s.mac = true
+    let w = opened(s)
+    assert w.rect_of(at(["window", "app", "sidebar", "mail"])) is .Some(mail) && mail.y >= 28.0
+    s.on(.Sidebar)
+    drawn(mut w, s)
+    assert w.rect_of(at(["window", "app", "main", "toolbar", "bar", "ends", "sidebar"])) is .Some(first) && first.x >= MAC_BUTTONS_W
+}
+
+test "the settings fit without scrolling" {
+    let s = with_projects(1)
+    s.on(.Ask { dialog: .Settings })
+    s.form.mailpit = .Installed
+    let w = opened(s)
+    let body = ["window", "settings-dialog", "center", "middle", "panel", "settings-body"]
+    let last: Vec<str> = body.to_vec()
+    last.push("Run Mailpit")
+    let .Some(around) = w.rect_of(at(body)) else { assert false; return }
+    let .Some(row) = w.rect_of(at(last)) else { assert false; return }
+    assert row.y + row.h <= around.y + around.h + 0.5
+}

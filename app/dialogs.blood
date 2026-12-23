@@ -1,51 +1,39 @@
 /// The Settings and Run history dialogs.
 namespace nexus.app
 
-priv fn section(mut v: ui.View<Msg>, k: Look, title: str) {
-    let style = strong(mut v, 12.5, k.muted)
-    v.text("section-$title", title, style)
-}
+priv const SETTING_H: f32 = 28.0
+priv const SETTING_GAP: f32 = 14.0
+priv const OPTION_H: f32 = 28.0
+priv const FIELD_W: f32 = 280.0
 
 /// A label with its control at the other end of the row.
 @inline
-priv fn setting(mut v: ui.View<Msg>, k: Look, label: str, hint: str, control: |mut ui.View<Msg>| -> ()) {
-    let row = v.open_row(label, ui.Box { w: .Fill, gap: 16.0, align: .Center })
-    about(mut v, k, label, hint)
+priv fn setting(mut v: ui.View<Msg>, k: Look, label: str, control: |mut ui.View<Msg>| -> ()) {
+    let row = v.open_row(label, ui.Box { w: .Fill, h: px(SETTING_H), gap: 16.0, align: .Center })
+    let text = plain(mut v, 13.0, k.text)
+    v.text_box("label", label, .Fill, .Hug, text)
     control(mut v)
     v.end(move row)
 }
 
-priv fn about(mut v: ui.View<Msg>, k: Look, label: str, hint: str) {
-    v.col("about", ui.Box { w: .Fill, gap: 2.0 }) { mut v =>
-        let text = plain(mut v, 13.0, k.text)
-        v.text_box("label", label, .Fill, .Hug, text)
-        let small = plain(mut v, SMALL_PT, k.muted)
-        if !hint.is_empty() { v.text_box("hint", hint, .Fill, .Hug, small) }
-    }
-}
-
-/// A label above a text field, and what it's for below.
-priv fn field(mut v: ui.View<Msg>, k: Look, key: str, label: str, hint: str, example: str, value: str, send: |move str| -> Msg) {
-    v.col("field-$key", ui.Box { w: .Fill, gap: 5.0 }) { mut v =>
-        let text = plain(mut v, 13.0, k.text)
-        v.text("label", label, text)
-        input(mut v, k, key, example, value, .Fill, send)
-        let small = plain(mut v, SMALL_PT, k.muted)
-        v.text_box("hint", hint, .Fill, .Hug, small)
-    }
-}
+/// How tall a list of `count` choices is, with the gap above it.
+priv fn options_h(count: u64) -> f32 { SETTING_GAP + 12.0 + count.to_f32() * (OPTION_H + 1.0) - 1.0 }
 
 fn settings_dialog(mut v: ui.View<Msg>, k: Look, s: App, h: f32) {
-    let tall = if h - 190.0 > 520.0 { 520.0 } else { h - 190.0 }
-    modal(mut v, k, "settings-dialog", "Settings", 560.0) { mut v =>
-        v.scroll("settings-body", ui.Box { w: .Fill, h: px(tall), gap: 16.0, pad: ui.Insets { left: 0.0, top: 0.0, right: 12.0, bottom: 0.0 } }) { mut v =>
-            section(mut v, k, "General")
-            setting(mut v, k, "Theme", "") { mut v =>
+    let editors = nexus.editor.all()
+    let servers = s.mail.servers()
+    let installed = s.form.mailpit is .Installed
+    let rows = if installed { 9.0 } else { 8.0 }
+    let more = if s.popup is .Some(.Editors) { options_h(editors.len()) } else if s.popup is .Some(.Servers) { options_h(servers.len() + 1) } else { 0.0 }
+    let needed = rows * (SETTING_H + SETTING_GAP) - SETTING_GAP + more
+    let room = h - 170.0
+    modal(mut v, k, "settings-dialog", "Settings", 520.0) { mut v =>
+        v.scroll("settings-body", ui.Box { w: .Fill, h: px(if needed < room { needed } else { room }), gap: SETTING_GAP }) { mut v =>
+            setting(mut v, k, "Theme") { mut v =>
                 choices(mut v, k, "theme", ["Dark", "Light"], .Some(if s.settings.theme is .Dark { 0 } else { 1 }), |i| .Theme { theme: if i == 0 { .Dark } else { .Light } })
             }
-            let editors = nexus.editor.all()
             let editor = if editors.find(|e| e.name == s.settings.editor) is .Some(e) { e.label.clone() } else { "VS Code" }
-            setting(mut v, k, "Editor", "Opens files from stack traces.") { mut v =>
+            setting(mut v, k, "Editor") { mut v =>
                 button(mut v, k, "editor", "$editor ▾", .Quiet, .Open { popup: .Editors })
             }
             if s.popup is .Some(.Editors) {
@@ -53,16 +41,18 @@ fn settings_dialog(mut v: ui.View<Msg>, k: Look, s: App, h: f32) {
                     for e in editors { menu_item(mut v, k, e.name, e.label, false, e.name == s.settings.editor, .Editor { name: e.name.clone() }) }
                 }
             }
-            field(mut v, k, "php-path", "PHP binary", "For PHP projects. Leave it empty to use the project's own, then Herd's or the one on your PATH.", "Found automatically", s.form.php_path, |move text| .PhpPath { text })
-            setting(mut v, k, "Notifications for errors", "When the active project logs one and Nexus isn't in front.") { mut v =>
-                toggle(mut v, k, "notify-errors", "Notifications for errors", s.settings.notify_errors, .NotifyErrors)
+            setting(mut v, k, "PHP binary") { mut v =>
+                input(mut v, k, "php-path", "Found automatically", s.form.php_path, px(FIELD_W), |move text| .PhpPath { text })
             }
-            rule(mut v, k, "between")
-            section(mut v, k, "Mail")
+            setting(mut v, k, "Error notifications") { mut v =>
+                toggle(mut v, k, "notify-errors", "Error notifications", s.settings.notify_errors, .NotifyErrors)
+            }
+            setting(mut v, k, "Mail notifications") { mut v =>
+                toggle(mut v, k, "notify-mail", "Mail notifications", s.settings.notify_mail, .NotifyMail)
+            }
             let pin = s.settings.mail_pin ?? ""
-            let servers = s.mail.servers()
             let pinned = if servers.find(|one| one.key() == pin) is .Some(one) { one.kind.label() } else if pin.is_empty() { "Automatic" } else { "Not running" }
-            setting(mut v, k, "Server", "Which one to read when several are running.") { mut v =>
+            setting(mut v, k, "Mail server") { mut v =>
                 button(mut v, k, "mail-server", "$pinned ▾", .Quiet, .Open { popup: .Servers })
             }
             if s.popup is .Some(.Servers) {
@@ -71,20 +61,21 @@ fn settings_dialog(mut v: ui.View<Msg>, k: Look, s: App, h: f32) {
                     for one in servers { menu_item(mut v, k, one.key(), "${one.kind.label()} · ${one.url}", false, one.key() == pin, .Server { key: one.key() }) }
                 }
             }
-            field(mut v, k, "mail-url", "Another address", "Nexus finds smtp4dev, Mailpit and MailHog on their usual ports by itself.", "http://127.0.0.1:8025", s.form.mail_url, |move text| .MailUrl { text })
-            setting(mut v, k, "Notifications for mail", "When a message arrives and Nexus isn't in front.") { mut v =>
-                toggle(mut v, k, "notify-mail", "Notifications for mail", s.settings.notify_mail, .NotifyMail)
+            setting(mut v, k, "Custom mail server") { mut v =>
+                input(mut v, k, "mail-url", "http://127.0.0.1:8025", s.form.mail_url, px(FIELD_W), |move text| .MailUrl { text })
             }
-            setting(mut v, k, "Nexus's own Mailpit", "For when no other mail server is running. Version ${nexus.mailpit.VERSION}.") { mut v =>
+            setting(mut v, k, "Built-in Mailpit") { mut v =>
                 match s.form.mailpit {
                     .Absent => button(mut v, k, "download-mailpit", "Download", .Quiet, .Download)
                     .Installed => button(mut v, k, "remove-mailpit", "Remove", .Bare, .RemoveMailpit)
                     _ => ui.kit.spinner(mut v, "busy", 16.0, k.muted)
                 }
             }
-            if s.form.mailpit is .Installed {
-                let modes: Vec<nexus.store.MailpitMode> = [.Off, .Nexus, .Login]
-                choices(mut v, k, "mailpit-mode", ["Off", "While Nexus is open", "At login"], modes.find_index(|m| m == s.settings.mailpit_mode), |i| .Mode { mode: modes[i] })
+            if installed {
+                setting(mut v, k, "Run Mailpit") { mut v =>
+                    let modes: Vec<nexus.store.MailpitMode> = [.Off, .Nexus, .Login]
+                    choices(mut v, k, "mailpit-mode", ["Off", "While Nexus is open", "At login"], modes.find_index(|m| m == s.settings.mailpit_mode), |i| .Mode { mode: modes[i] })
+                }
             }
         }
         v.row("footer", ui.Box { w: .Fill, justify: .End }) { mut v =>

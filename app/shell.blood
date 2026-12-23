@@ -3,6 +3,11 @@ namespace nexus.app
 
 const TOOLBAR_H: f32 = 48.0
 const SIDEBAR_W: f32 = 240.0
+/// macOS draws its window buttons over the window's top left corner, this far across.
+const MAC_BUTTONS_W: f32 = 78.0
+
+/// The room above the sidebar's first row, which on macOS leaves the window buttons a toolbar's height.
+fn App.sidebar_top(s: App) -> f32 { if s.mac { TOOLBAR_H } else { 8.0 } }
 
 /// Where the main part of the window starts, and its size below the toolbar.
 fn App.main_area(s: App, w: f32, h: f32) -> (f32, f32, f32) {
@@ -63,6 +68,8 @@ priv fn toolbar(mut v: ui.View<Msg>, k: Look, s: App, w: f32) {
                 }
             }
             bar(mut v, "ends", TOOLBAR_H - 1.0) { mut v =>
+                // The bar already starts 12 in, and leaves 8 between what's in it...
+                if s.mac && !s.sidebar { v.spacer("window-buttons", px(MAC_BUTTONS_W - 20.0), px(1.0)) }
                 icon_button(mut v, k, "sidebar", if s.sidebar { "Hide the sidebar" } else { "Show the sidebar" }, .Panel, .Sidebar)
                 let name = v.style(ui.Style { font: ui.Font.sized(13.0, ui.FACE_SEMIBOLD), color: .Some(k.text) })
                 if s.place is .Mail {
@@ -93,7 +100,7 @@ priv fn side_row(mut v: ui.View<Msg>, k: Look, key: str, label: str, h: f32, sel
 }
 
 priv fn sidebar(mut v: ui.View<Msg>, k: Look, s: App, h: f32) {
-    let style = v.style(ui.Style { bg: .Some(k.side), pad: ui.Insets.all(8.0) })
+    let style = v.style(ui.Style { bg: .Some(k.side), pad: ui.Insets { left: 8.0, top: s.sidebar_top(), right: 8.0, bottom: 8.0 } })
     v.col("sidebar", ui.Box { w: px(SIDEBAR_W), h: px(h), gap: 2.0, style }) { mut v =>
         let unread = s.mail.unread()
         side_row(mut v, k, "mail", if unread > 0 { "Mail, $unread unread" } else { "Mail" }, 32.0, s.place is .Mail, .Go { place: .Mail }) { mut v =>
@@ -109,7 +116,7 @@ priv fn sidebar(mut v: ui.View<Msg>, k: Look, s: App, h: f32) {
             v.space()
             icon_button(mut v, k, "add-project", "Add a project", .Plus, .PickProject)
         }
-        v.scroll("list", ui.Box { w: .Fill, h: px(h - 16.0 - 32.0 - 36.0 - 34.0 - 6.0), gap: 2.0 }) { mut v =>
+        v.scroll("list", ui.Box { w: .Fill, h: px(h - s.sidebar_top() - 8.0 - 32.0 - 36.0 - 34.0 - 6.0), gap: 2.0 }) { mut v =>
             for p in s.projects {
                 let selected = s.place is .Project && s.settings.active_project_id == .Some(p.id)
                 v.stack("project-${p.id}", ui.Box { w: .Fill, h: px(45.0) }) { mut v =>
@@ -196,7 +203,7 @@ priv fn popup(mut v: ui.View<Msg>, k: Look, s: App, x: f32, w: f32) {
     match open {
         .Project { id } => {
             let at = s.projects.find_index(|p| p.id == id) ?? 0
-            float(mut v, k, "project-menu", 40.0, 8.0 + 32.0 + 36.0 + 4.0 + (at + 1).to_f32() * 47.0, 200.0) { mut v =>
+            float(mut v, k, "project-menu", 40.0, s.sidebar_top() + 32.0 + 36.0 + 4.0 + (at + 1).to_f32() * 47.0, 200.0) { mut v =>
                 menu_item(mut v, k, "copy-path", "Copy path", false, false, .CopyPath { id })
                 menu_item(mut v, k, "reveal", "Show in file manager", false, false, .Reveal { id })
                 rule(mut v, k, "rule")
