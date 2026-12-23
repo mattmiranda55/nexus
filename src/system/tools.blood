@@ -1,0 +1,74 @@
+/// Finds the command-line tools a project needs.
+namespace nexus.tools
+
+/// The first `name` on the search path.
+pub fn find(m: nexus.Machine, name: str) -> Option<str> needs { std.sys.Fs } {
+    for folder in search_path(m) {
+        for candidate in executables(nexus.join(folder, name)) {
+            if nexus.is_file(candidate) { return .Some(candidate.clone()) }
+        }
+    }
+    .None
+}
+
+/// `PATH` for the programs Nexus starts.
+///
+/// An app opened from Finder or a Linux launcher doesn't get the `PATH` a shell sets up, so the
+/// places PHP, Cargo and Go install to are added after it.
+pub fn path_variable(m: nexus.Machine) -> str {
+    std.text.join(search_path(m), if std.os.windows() { ";" } else { ":" })
+}
+
+priv fn search_path(m: nexus.Machine) -> Vec<str> {
+    let folders = std.path.split_paths(m.var("PATH") ?? "")
+    let extra: Vec<str> = []
+    if m.home is .Some(home) {
+        extra.push(nexus.join(home, ".cargo/bin"))
+        extra.push(nexus.join(home, "go/bin"))
+        extra.push(nexus.join(home, ".local/bin"))
+    }
+    if std.os.windows() {
+        if m.var("ProgramFiles") is .Some(programs) { extra.push(nexus.join(programs, "Go/bin")) }
+    } else {
+        for folder in ["/opt/homebrew/bin", "/usr/local/bin", "/usr/local/go/bin"] { extra.push(folder.clone()) }
+    }
+    for folder in move extra {
+        if !folders.contains(folder) { folders.push(move folder) }
+    }
+    folders
+}
+
+/// The file names `base` can have. Windows needs the extension spelled out: `php` isn't a file
+/// there even when `php.exe` or a Herd `.bat` shim sits right next to it.
+pub fn executables(base: str) -> Vec<str> {
+    if !std.os.windows() || std.path.extension_view_in(.Windows, base) is .Some(_) { return [base.clone()] }
+    ["$base.exe", "$base.bat", "$base.cmd"]
+}
+
+/// What a project's process must not inherit from Nexus.
+///
+/// Laravel's `.env` loaders, in all three languages, never replace a variable that already exists,
+/// so a leaked one would beat the project's own setting.
+pub fn is_foreign(name: str) -> bool {
+    let laravel = [
+        "APP_ENV", "APP_DEBUG", "APP_KEY", "APP_URL", "APP_BASE_PATH", "APP_CONFIG_CACHE", "APP_ROUTES_CACHE",
+        "APP_SERVICES_CACHE", "APP_PACKAGES_CACHE", "APP_EVENTS_CACHE", "LARAVEL_STORAGE_PATH",
+    ]
+    for one in laravel { if name == one { return true } }
+    name.starts_with("NEXUS_")
+}
+
+/// The environment a project's process gets: what a terminal would give it, and `extra`.
+pub fn environment(m: nexus.Machine, extra: Vec<(str, str)>) -> Vec<str> {
+    let out: Vec<str> = []
+    for pair in m.vars {
+        let path = pair.0.eq_ignore_ascii_case("PATH")
+        let replaced = extra.find_index(|e| e.0 == pair.0) is .Some(_)
+        if !path && !replaced && !pair.0.is_empty() && !pair.0.starts_with("=") && !is_foreign(pair.0) {
+            out.push("${pair.0}=${pair.1}")
+        }
+    }
+    out.push("PATH=${path_variable(m)}")
+    for pair in extra { out.push("${pair.0}=${pair.1}") }
+    out
+}

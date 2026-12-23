@@ -1,0 +1,41 @@
+namespace nexus.env_file
+
+priv fn with(contents: str) -> EnvFile needs { std.sys.Fs } fails { std.sys.IoError, std.NotFound } {
+    std.sys.Fs.make_dir_all("/app")?
+    std.sys.Fs.write("/app/.env", std.bytes.of_str(contents))?
+    let found = open("/app")?
+    if move found is .Some(f) { f } else { fail std.NotFound {} }
+}
+
+test "a missing file is none" {
+    provide { std.sys.MemFs } { assert open("/app")? is .None }
+}
+
+test "values lose their quotes" {
+    provide { std.sys.MemFs } {
+        let env = with("A=\"one two\"\nB='x'\nMAIL_HOST_NAME=no\nC=null\nD=$${A}\n")?
+        assert env.get("A") == .Some("one two")
+        assert env.get("B") == .Some("x")
+        assert env.get("MAIL_HOST") is .None
+        assert env.literal("C") is .None
+        assert env.literal("D") is .None
+    }
+}
+
+test "only wrong or missing keys are written" {
+    provide { std.sys.MemFs } {
+        let env = with("APP=1\nMAIL_MAILER=log\nMAIL_HOST=127.0.0.1\n")?
+        let changed = env.set([("MAIL_MAILER", "smtp"), ("MAIL_HOST", "127.0.0.1"), ("MAIL_PORT", "1025")])?
+        assert changed == ["MAIL_MAILER", "MAIL_PORT"]
+        assert std.sys.Fs.read_text("/app/.env")? == "APP=1\nMAIL_MAILER=smtp\nMAIL_HOST=127.0.0.1\nMAIL_PORT=1025\n"
+    }
+}
+
+test "crlf files stay crlf and compare equal" {
+    provide { std.sys.MemFs } {
+        let env = with("MAIL_MAILER=smtp\r\nX=1\r\n")?
+        assert env.set([("MAIL_MAILER", "smtp")])?.is_empty()
+        let _ = env.set([("X", "2"), ("Y", "$$3\\")])?
+        assert std.sys.Fs.read_text("/app/.env")? == "MAIL_MAILER=smtp\r\nX=2\r\nY=$$3\\\r\n"
+    }
+}

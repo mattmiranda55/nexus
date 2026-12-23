@@ -1,0 +1,114 @@
+namespace nexus.projects
+
+priv fn put(path: str, contents: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(std.path.parent_in(.Posix, path) ?? "/")?
+    std.sys.Fs.write(path, std.bytes.of_str(contents))?
+}
+
+priv fn detected(file: str, contents: str) -> Option<nexus.store.Language> {
+    provide { std.sys.MemFs } {
+        put("/app/$file", contents) ?? ()
+        detect("/app")
+    }
+}
+
+test "each language's marker is recognised" {
+    assert detected("artisan", "") == .Some(.Php)
+    assert detected("Cargo.toml", "[dependencies]\nlaravel-rust = \"0.4\"") == .Some(.Rust)
+    assert detected("Cargo.toml", "[dependencies.laravel]\npackage = \"laravel-rust\"") == .Some(.Rust)
+    assert detected("go.mod", "module app\n\nrequire go.laravel.com v0.4.0\n") == .Some(.Go)
+    assert detected("go.mod", "module app\nrequire (\n\tgo.laravel.com v0.4.0\n)\n") == .Some(.Go)
+}
+
+test "other projects are not laravel" {
+    assert detected("Cargo.toml", "[dependencies]\naxum = \"1\"") is .None
+    assert detected("Cargo.toml", "not toml [") is .None
+    assert detected("go.mod", "module app\nrequire go.laravel.com.evil v1\n") is .None
+    assert detected("go.mod", "module app\nrequire go.laravel.com v0.4.0 // indirect\n") is .None
+    assert detected("composer.json", "{}") is .None
+}
+
+test "adding a project makes it active and adding it twice does not copy it" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        nexus.store.migrate()?
+        put("/work/shop/artisan", "")?
+        let first = add("/work/shop", "/")?
+        let again = add("shop/", "/work")?
+        assert first.id == again.id
+        assert first.name == "shop"
+        assert nexus.store.projects()?.len() == 1
+        assert nexus.store.settings()?.active_project_id == .Some(first.id)
+    }
+}
+
+test "a folder without a laravel app is refused" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        nexus.store.migrate()?
+        let refused = try add("/nope", "/")
+        if refused is .Err(e) { assert e.text().contains("isn't a Laravel project") } else { assert false }
+    }
+}
+
+test "a project that was rewritten changes language" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        nexus.store.migrate()?
+        put("/shop/artisan", "")?
+        let _ = add("/shop", "/")?
+        std.sys.Fs.remove("/shop/artisan")?
+        put("/shop/go.mod", "module app\nrequire go.laravel.com v0.4.0\n")?
+        assert add("/shop", "/")?.language is .Go
+    }
+}
+
+test "removing a project takes its history and leaves its files" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        nexus.store.migrate()?
+        put("/shop/artisan", "")?
+        let project = add("/shop", "/")?
+        nexus.store.record_run(project.id, "1;", true, 5)?
+        nexus.store.remove_project(project.id)?
+        assert nexus.store.projects()?.is_empty()
+        assert nexus.store.history(project.id)?.is_empty()
+        assert nexus.store.settings()?.active_project_id is .None
+        assert nexus.is_file("/shop/artisan")
+    }
+}
+
+test "history keeps the newest hundred of each project" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        nexus.store.migrate()?
+        let one = nexus.store.save_project("/one", .Php)?
+        let other = nexus.store.save_project("/other", .Php)?
+        nexus.store.record_run(other.id, "other", true, 1)?
+        for i in 0u64..103 { nexus.store.record_run(one.id, "$i", true, 2)? }
+        let kept = nexus.store.history(one.id)?
+        assert kept.len() == 100
+        assert kept[0].code == "102"
+        assert kept[99].code == "3"
+        assert nexus.store.history(other.id)?.len() == 1
+    }
+}
+
+test "scratch code is kept as it was typed" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        nexus.store.migrate()?
+        let project = nexus.store.save_project("/one", .Php)?
+        nexus.store.save_scratch(project.id, "  $$a;\n\n")?
+        let read = nexus.store.project(project.id)?
+        if read is .Some(p) { assert p.scratch == .Some("  $$a;\n\n") } else { assert false }
+    }
+}
+
+test "settings keep what other parts own" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        nexus.store.migrate()?
+        nexus.store.pin_mail(.Some("mailpit|http://127.0.0.1:8025"))?
+        let changed = nexus.store.settings()?
+        changed.theme = .Light
+        changed.mail_pin = .None
+        nexus.store.save_settings(changed)?
+        let read = nexus.store.settings()?
+        assert read.theme is .Light
+        assert read.mail_pin == .Some("mailpit|http://127.0.0.1:8025")
+    }
+}

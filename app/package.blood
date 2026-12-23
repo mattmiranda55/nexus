@@ -1,0 +1,13 @@
+/// The program: Nexus's window, and the commands it has in a terminal.
+Package {
+    name: "nexus.app"
+    version: "0.3.0"
+    entry: "nexus.app.main"
+    deps: [
+        Dep { name: "nexus", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
+        Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
+        Dep { name: "ui.app", source: .Blood, allow_ffi: true }
+        Dep { name: "ui.desktop", source: .Blood, allow_ffi: true }
+        Dep { name: "ui.tokens", source: .Blood }
+    ]
+}

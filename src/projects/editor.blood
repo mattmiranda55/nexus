@@ -1,0 +1,75 @@
+/// Links that open a file at a line in the user's editor.
+namespace nexus.editor
+
+pub struct Editor {
+    /// How the settings store it.
+    pub name: str,
+    pub label: str,
+    /// `FILE` and `LINE` are filled in.
+    pub url: str,
+}
+
+pub fn all() -> Vec<Editor> {
+    [
+        Editor { name: "vscode", label: "VS Code", url: "vscode://fileFILE:LINE" },
+        Editor { name: "vscodium", label: "VSCodium", url: "vscodium://fileFILE:LINE" },
+        Editor { name: "cursor", label: "Cursor", url: "cursor://fileFILE:LINE" },
+        Editor { name: "zed", label: "Zed", url: "zed://fileFILE:LINE" },
+        Editor { name: "phpstorm", label: "PhpStorm", url: "phpstorm://open?file=FILE&line=LINE" },
+        Editor { name: "rustrover", label: "RustRover", url: "rustrover://open?file=FILE&line=LINE" },
+        Editor { name: "goland", label: "GoLand", url: "goland://open?file=FILE&line=LINE" },
+        Editor { name: "sublime", label: "Sublime Text", url: "subl://open?url=file://FILE&line=LINE" },
+        Editor { name: "textmate", label: "TextMate", url: "txmt://open?url=file://FILE&line=LINE" },
+    ]
+}
+
+pub fn url(editor: str, file: str, line: u64) -> str {
+    let shape = "vscode://fileFILE:LINE"
+    for one in all() { if editor == one.name { shape = one.url.clone() } }
+    // The line first: an escaped path has no capitals to mistake for it, but a file could...
+    shape.replace("LINE", "$line").replace("FILE", url_path(file))
+}
+
+/// The path with forward slashes, a leading one even before a Windows drive, and everything else
+/// a URL gives a meaning to escaped.
+fn url_path(file: str) -> str {
+    let path = (file.strip_prefix("\\\\?\\") ?? file.clone()).replace("\\", "/")
+    let drive = path.len() > 1 && path.byte(1) == 58
+    let out = if path.starts_with("/") { "" } else { "/" }
+    for i in 0..path.len() {
+        let b = path.byte(i)
+        if nexus.is_word(b) || b == 47 || b == 45 || b == 46 || b == 126 || (drive && i == 1) {
+            out.push_byte(b)
+        } else {
+            out.push("%")
+            out.push_hex_u64_upper(b.to_u64(), 2)
+        }
+    }
+    out
+}
+
+/// Starts whatever the system opens `url` with. Only links Nexus made itself come here.
+pub fn open(url: str) needs { std.sys.Process } fails { nexus.process.Failure } {
+    if std.os.macos() {
+        nexus.process.start("/usr/bin/open", [url.clone()])?
+    } else if std.os.windows() {
+        nexus.process.start("rundll32.exe", ["url.dll,FileProtocolHandler", url.clone()])?
+    } else {
+        nexus.process.start("xdg-open", [url.clone()])?
+    }
+}
+
+test "each editor has its own scheme" {
+    assert url("vscode", "/app/a b/Foo.php", 7) == "vscode://file/app/a%20b/Foo.php:7"
+    assert url("phpstorm", "/app/a b/Foo.php", 7) == "phpstorm://open?file=/app/a%20b/Foo.php&line=7"
+    assert url("sublime", "/app/a b/Foo.php", 7) == "subl://open?url=file:///app/a%20b/Foo.php&line=7"
+}
+
+test "windows paths become urls" {
+    assert url_path("C:\\Users\\me\\a#b.php") == "/C:/Users/me/a%23b.php"
+    assert url_path("\\\\?\\C:\\x.rs") == "/C:/x.rs"
+}
+
+test "a path cannot add parameters" {
+    assert url_path("/a&line=9?x") == "/a%26line%3D9%3Fx"
+}

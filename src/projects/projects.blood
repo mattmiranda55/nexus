@@ -1,0 +1,59 @@
+/// Registering Laravel apps and telling which language they're written in.
+namespace nexus.projects
+
+@derive(Eq, Show)
+pub enum Error {
+    NotLaravel { path: str },
+    Database { reason: str },
+}
+
+pub fn Error.text(e: Error) -> str {
+    match e {
+        .NotLaravel { path } =>
+            "$path isn't a Laravel project. Nexus looks for an artisan file, a Cargo.toml that depends on laravel-rust, or a go.mod that requires go.laravel.com.",
+        .Database { reason } => reason.clone(),
+    }
+}
+
+/// The language of the Laravel app in `folder`, or `.None` when there isn't one.
+pub fn detect(folder: str) -> Option<nexus.store.Language> needs { std.sys.Fs } {
+    if nexus.is_file(nexus.join(folder, "artisan")) { return .Some(.Php) }
+    if depends_on_laravel(nexus.read_lossy(nexus.join(folder, "Cargo.toml")) ?? "") { return .Some(.Rust) }
+    if requires_laravel(nexus.read_lossy(nexus.join(folder, "go.mod")) ?? "") { return .Some(.Go) }
+    .None
+}
+
+pub fn depends_on_laravel(manifest: str) -> bool {
+    let doc = toml.parse(manifest) ?? return false
+    let .Some(dependencies) = doc.get("dependencies") else { return false }
+    let .Table(entries) = dependencies else { return false }
+    for entry in entries {
+        if entry.key == "laravel-rust" { return true }
+        if entry.value.get_str("package") is .Some(name) && name == "laravel-rust" { return true }
+    }
+    false
+}
+
+pub fn requires_laravel(module: str) -> bool {
+    for line in module.lines() {
+        let words = line.split_whitespace()
+        let at: u64 = if words.len() > 0 && words[0] == "require" { 1 } else { 0 }
+        if words.len() > at && words[at] == "go.laravel.com" && !line.contains("// indirect") { return true }
+    }
+    false
+}
+
+/// Registers the app in `folder`, or finds it when it already is, and makes it the active one.
+/// A relative `folder` is read from `here`.
+pub fn add(folder: str, here: str) -> nexus.store.Project needs { std.sys.Fs, sql.Db, std.sys.Clock } fails { Error } {
+    // Normalising drops a trailing separator, which would register the same folder twice...
+    let path = if nexus.is_absolute(folder) { nexus.join(folder, ".") } else { nexus.join(here, folder) }
+    let .Some(language) = detect(path) else { fail .NotLaravel { path } }
+    try {
+        let project = nexus.store.save_project(path, language)?
+        nexus.store.activate(.Some(project.id))?
+        project
+    } catch {
+        e => fail .Database { reason: nexus.store.explain(e) },
+    }
+}

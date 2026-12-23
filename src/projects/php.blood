@@ -1,0 +1,47 @@
+/// Which PHP runs a project's tinker.
+namespace nexus.php
+
+pub const MISSING: str = "Couldn't find PHP. Set its path in Settings, or with NEXUS_PHP_PATH."
+
+/// The project's own PHP (Herd or vendored) first, then Herd's, then the configured one, then
+/// whatever is on the `PATH`.
+pub fn resolve(m: nexus.Machine, project: str, setting: Option<str>) -> Option<str> needs { std.sys.Fs } {
+    for candidate in candidates(m, project, setting) {
+        if nexus.is_file(candidate) { return .Some(candidate.clone()) }
+    }
+    nexus.tools.find(m, "php")
+}
+
+fn candidates(m: nexus.Machine, project: str, setting: Option<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for local in [".herd/bin/php", ".config/herd/bin/php", "vendor/bin/php"] {
+        out.append_cloned(nexus.tools.executables(nexus.join(project, local)))
+    }
+    if m.home is .Some(home) { out.append_cloned(nexus.tools.executables(nexus.join(home, ".config/herd/bin/php"))) }
+    if std.os.macos() {
+        out.push("/Applications/Herd.app/Contents/Resources/bin/php")
+    } else if std.os.windows() {
+        if m.var("LOCALAPPDATA") is .Some(local) { out.push(nexus.join(local, "Herd/bin/php.exe")) }
+        out.push("C:\\Program Files\\Herd\\bin\\php.exe")
+    }
+    for configured in [setting.clone() ?? "", m.var("NEXUS_PHP_PATH") ?? ""] {
+        let path = configured.trim()
+        if !path.is_empty() { out.push(move path) }
+    }
+    out
+}
+
+test "a project's own php beats the configured one" {
+    provide { std.sys.MemFs } {
+        let m = nexus.Machine.from_vars([], "/tmp")
+        for path in ["/elsewhere", "/app/vendor/bin"] { std.sys.Fs.make_dir_all(path)? }
+        std.sys.Fs.write("/elsewhere/php", [])?
+        assert resolve(m, "/app", .Some("/elsewhere/php")) == .Some("/elsewhere/php")
+        std.sys.Fs.write("/app/vendor/bin/php", [])?
+        assert resolve(m, "/app", .Some("/elsewhere/php")) == .Some("/app/vendor/bin/php")
+    }
+}
+
+test "blank settings are ignored" {
+    for path in candidates(nexus.Machine.from_vars([], "/tmp"), "/app", .Some("  ")) { assert !path.is_empty() }
+}

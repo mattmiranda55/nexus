@@ -1,0 +1,88 @@
+/// Reads and edits a project's `.env`, changing only the lines it has to.
+namespace nexus.env_file
+
+pub struct EnvFile {
+    path: str,
+    contents: str,
+}
+
+/// `.None` when the project has no `.env`.
+pub fn open(project: str) -> Option<EnvFile> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = nexus.join(project, ".env")
+    try {
+        let contents = nexus.read_lossy(path)?
+        .Some(EnvFile { path, contents })
+    } catch {
+        e => if e.kind is .NotFound { .None } else { fail e },
+    }
+}
+
+/// The value of `key`, without its quotes.
+pub fn EnvFile.get(f: EnvFile, key: str) -> Option<str> {
+    for line in f.contents.lines_views() {
+        if assigned(line, key) is .Some(value) {
+            return .Some(value.trim().trim_bytes(|b| b == 34 || b == 39))
+        }
+    }
+    .None
+}
+
+/// Like `get`, but `.None` for blank and `null` values and ones that refer to another variable.
+pub fn EnvFile.literal(f: EnvFile, key: str) -> Option<str> {
+    let value = f.get(key)?
+    if value.is_empty() || value.eq_ignore_ascii_case("null") || value.contains("$${") { return .None }
+    .Some(value)
+}
+
+/// Writes the values that are missing or different, and returns their keys.
+pub fn EnvFile.set(mut f: EnvFile, values: Vec<(str, str)>) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let changed: Vec<str> = []
+    for pair in values {
+        let same = if f.get(pair.0) is .Some(now) { now == pair.1 } else { false }
+        if !same {
+            f.contents = with_value(f.contents, pair.0, pair.1)
+            changed.push(pair.0.clone())
+        }
+    }
+    if !changed.is_empty() { std.sys.Fs.write(f.path, std.bytes.of_str(f.contents))? }
+    changed
+}
+
+priv fn assigned(line: view str, key: str) -> Option<str> {
+    let rest = line.strip_prefix(key) ?? return .None
+    .Some(rest.strip_prefix("=") ?? return .None)
+}
+
+/// `contents` with `key` replaced in place, or appended, keeping the file's own line endings.
+priv fn with_value(contents: str, key: str, value: str) -> str {
+    let ending = if contents.contains("\r\n") { "\r\n" } else { "\n" }
+    let result = ""
+    let replaced = false
+    let at: u64 = 0
+    while at < contents.len() {
+        let end = line_end(contents, at)
+        let line: view str = contents[at..end]
+        if !replaced && assigned(line, key) is .Some(_) {
+            replaced = true
+            result.push("$key=$value")
+            result.push(if line.ends_with("\r\n") { "\r\n" } else if line.ends_with("\n") { "\n" } else { "" })
+        } else {
+            result.push(line)
+        }
+        at = end
+    }
+    if !replaced {
+        let kept = result.len()
+        while kept > 0 && (result.byte(kept - 1) == 10 || result.byte(kept - 1) == 13) { kept -= 1 }
+        let trimmed = nexus.cut(result, 0, kept)
+        result = trimmed
+        if !result.is_empty() { result.push(ending) }
+        result.push("$key=$value$ending")
+    }
+    result
+}
+
+/// Where the line at `at` ends, after its line ending.
+priv fn line_end(contents: str, at: u64) -> u64 {
+    try { contents.find_from("\n", at)? + 1 } catch { std.NotFound {} => contents.len() }
+}

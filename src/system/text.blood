@@ -1,0 +1,38 @@
+/// Small things several parts of Nexus do to text.
+namespace nexus
+
+/// An owned copy of the bytes from `from` to `to`, moved back to where a character starts.
+pub fn cut(s: str, from: u64, to: u64) -> str {
+    let end = s.floor_char_boundary(if to < s.len() { to } else { s.len() })
+    let start = s.floor_char_boundary(if from < end { from } else { end })
+    let part: view str = s[start..end]
+    part.to_owned()
+}
+
+/// At most `limit` bytes of `s`, with a note about what was left out.
+pub fn shorten(s: str, limit: u64) -> str {
+    if s.len() <= limit { return s.clone() }
+    "${cut(s, 0, limit)}…"
+}
+
+/// Everything before the first `sep` and everything after it, or `s` and nothing.
+pub fn halves(s: str, sep: str) -> (str, str) {
+    let at = s.find(sep) ?? s.len()
+    let after = if at < s.len() { at + sep.len() } else { at }
+    let first = cut(s, 0, at)
+    let rest = cut(s, after, s.len())
+    (first, rest)
+}
+
+/// `1 row`, `12 rows`.
+pub fn count(n: u64, one: str, many: str) -> str { if n == 1 { "$n $one" } else { "$n $many" } }
+
+/// Whether `haystack` contains `needle`, whatever their case.
+pub fn has(haystack: str, needle: str) -> bool { haystack.lower().contains(needle.lower()) }
+
+pub fn is_word(b: u8) -> bool { (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 95 }
+
+/// `2026-12-01 09:30:00` in UTC, the way Laravel writes a timestamp column.
+pub fn timestamp() -> str needs { std.sys.Clock } {
+    std.time.format_civil(std.time.utc(std.sys.Clock.wall()), "%Y-%m-%d %H:%M:%S")
+}

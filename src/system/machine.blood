@@ -1,0 +1,104 @@
+/// The computer Nexus runs on: its environment and where Nexus keeps its own files.
+///
+/// Read once at the start, because the background tasks can't reach `std.sys.Env`, and because a
+/// test can then say what the computer looks like.
+namespace nexus
+
+pub struct Machine {
+    /// `NEXUS_DATA_DIR`, or the platform's per-user data directory.
+    pub data: str,
+    pub home: Option<str>,
+    pub vars: Vec<(str, str)>,
+}
+
+pub fn Machine.detect() -> Machine needs { std.sys.Env } {
+    Machine.from_vars(std.sys.Env.vars(), std.sys.temp_dir())
+}
+
+pub fn Machine.from_vars(move vars: Vec<(str, str)>, temp: str) -> Machine {
+    let home = lookup(vars, if std.os.windows() { "USERPROFILE" } else { "HOME" })
+    let data = data_dir(vars, home, temp)
+    Machine { data, home, vars }
+}
+
+/// A variable that is set and not empty.
+pub fn Machine.var(m: Machine, name: str) -> Option<str> { lookup(m.vars, name) }
+
+/// The database the window and an agent's MCP server share.
+pub fn Machine.database(m: Machine) -> str { join(join(m.data, "database"), "nexus.sqlite") }
+
+/// Creates the folders Nexus writes to.
+pub fn Machine.prepare(m: Machine) needs { std.sys.Fs } fails { std.sys.IoError } {
+    for folder in ["storage/logs", "storage/app", "database"] {
+        std.sys.Fs.make_dir_all(join(m.data, folder))?
+    }
+}
+
+priv fn lookup(vars: Vec<(str, str)>, name: str) -> Option<str> {
+    for pair in vars {
+        // Windows calls it `Path`, and doesn't mind how anyone else spells it...
+        let same = if std.os.windows() { std.text.eq_ignore_ascii_case(pair.0, name) } else { pair.0 == name }
+        if same && !pair.1.is_empty() { return .Some(pair.1.clone()) }
+    }
+    .None
+}
+
+priv fn data_dir(vars: Vec<(str, str)>, home: Option<str>, temp: str) -> str {
+    if lookup(vars, "NEXUS_DATA_DIR") is .Some(path) { return path.clone() }
+    let base = home.clone() ?? temp.clone()
+    if std.os.macos() {
+        join(base, "Library/Application Support/Nexus")
+    } else if std.os.windows() {
+        join(lookup(vars, "LOCALAPPDATA") ?? join(base, "AppData/Local"), "Nexus")
+    } else {
+        let shared = lookup(vars, "XDG_DATA_HOME") ?? ""
+        join(if is_absolute(shared) { shared } else { join(base, ".local/share") }, "nexus")
+    }
+}
+
+/// `child` inside `base`, in the platform's own spelling.
+pub fn join(base: str, child: str) -> str {
+    let flavor = std.path.host_flavor()
+    std.path.normalize_in(flavor, std.path.join_in(flavor, base, child))
+}
+
+pub fn is_absolute(path: str) -> bool { !path.is_empty() && std.path.is_abs_in(std.path.host_flavor(), path) }
+
+/// The last part of a path.
+pub fn file_name(path: str) -> str {
+    std.path.file_name_in(std.path.host_flavor(), path) ?? path.clone()
+}
+
+pub fn is_file(path: str) -> bool needs { std.sys.Fs } {
+    let stat = try std.sys.Fs.stat(path)
+    if stat is .Ok(s) { s.kind is .File } else { false }
+}
+
+pub fn is_dir(path: str) -> bool needs { std.sys.Fs } {
+    let stat = try std.sys.Fs.stat(path)
+    if stat is .Ok(s) { s.kind is .Dir } else { false }
+}
+
+/// The file's text, with anything that isn't UTF-8 replaced.
+pub fn read_lossy(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.text.from_utf8_lossy(std.sys.Fs.read(path)?.view_of())
+}
+
+/// What went wrong with a file, for a person.
+pub fn explain(error: std.sys.IoError) -> str {
+    let what = match error.kind {
+        .NotFound => "it doesn't exist",
+        .Denied => "permission denied",
+        .Exists => "it already exists",
+        .NotDir => "it isn't a folder",
+        .IsDir => "it's a folder",
+        .Invalid => "the name or contents aren't valid",
+        .Other { code } => "system error $code",
+        .NotEmpty => "the folder isn't empty",
+        .TimedOut => "it took too long",
+        .BrokenPipe => "the other side closed",
+        .UnexpectedEof => "it ended too soon",
+        .WouldBlock => "it's busy",
+    }
+    if error.path.is_empty() { what } else { "${error.path}: $what" }
+}

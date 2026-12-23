@@ -1,0 +1,178 @@
+/// Runs a program to completion, killing everything it started when it runs too long or the
+/// caller asks it to stop. The one place in Nexus that waits for a program.
+namespace nexus.process
+
+/// Everything a child prints is kept in memory, so there is a ceiling.
+priv const MAX_OUTPUT: u64 = 33554432
+
+/// How long one look at a pipe may wait before the other pipe and the stop flag get theirs.
+priv const BEAT_NS: u64 = 10000000
+
+pub struct Process {
+    pub program: str,
+    pub args: Vec<str> = [],
+    pub dir: str,
+    /// `KEY=VALUE`, complete: nothing else is inherited.
+    pub env: Vec<str>,
+    pub input: str = "",
+    /// `0` means it may take as long as it likes.
+    pub timeout_ms: u64 = 0,
+}
+
+pub struct Finished {
+    pub ok: bool,
+    pub stdout: str,
+    pub stderr: str,
+}
+
+@derive(Eq, Show)
+pub enum Failure {
+    Start { program: str, reason: str },
+    Lost { reason: str },
+    TimedOut { seconds: u64 },
+    Stopped,
+}
+
+pub fn Failure.text(f: Failure) -> str {
+    match f {
+        .Start { program, reason } => "Could not start $program: $reason",
+        .Lost { reason } => "Lost the process: $reason",
+        .TimedOut { seconds } => "Execution timed out (${seconds}s limit)",
+        .Stopped => "Stopped.",
+    }
+}
+
+/// Runs `p`, asking `stop` between reads whether to give up, and calling `line` with each line
+/// the program writes to its error output, as it does.
+pub fn run(p: Process, stop: || -> bool, line: |str| -> ()) -> Finished
+    needs { std.sys.Process, std.sys.Clock } fails { Failure }
+{
+    let command = std.sys.command(p.program)
+    command.args = p.args.clone()
+    command.cwd = p.dir.clone()
+    command.env = .Some(p.env.clone())
+    // Its own group, or job on Windows, so a kill reaches the whole tree...
+    let options = std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .Capture, own_group: true, reset_sigpipe: true }
+    let child = try { std.sys.spawn_io(command, options)? } catch {
+        e => fail .Start { program: p.program.clone(), reason: reason(e) },
+    }
+    let input = std.bytes.of_str(p.input)
+    let pump = Pump { feeding: !input.is_empty() }
+    if input.is_empty() { child.close_stdin() }
+    let started = std.sys.Clock.now()
+    loop {
+        if stop() {
+            child.abort()
+            fail .Stopped
+        }
+        if p.timeout_ms > 0 && std.sys.Clock.now() - started > p.timeout_ms * 1000000 {
+            child.abort()
+            fail .TimedOut { seconds: p.timeout_ms / 1000 }
+        }
+        // The input is written while the output is read: a child that fills its output pipe stops
+        // reading...
+        if pump.feeding && !pump.feed(mut child, input.view_of()) { child.close_stdin() }
+        let turned = try pump.turn(mut child)
+        if turned is .Err(e) {
+            let why = reason(e)
+            child.abort()
+            fail .Lost { reason: why }
+        }
+        for text in pump.new_lines() { line(text) }
+        if !pump.out_open && !pump.err_open { break }
+    }
+    let exit = try { child.wait()? } catch { e => fail .Lost { reason: reason(e) } }
+    Finished {
+        ok: exit is .Code { code: 0 },
+        stdout: std.text.from_utf8_lossy(pump.out.view_of()),
+        stderr: std.text.from_utf8_lossy(pump.err.view_of()),
+    }
+}
+
+/// `run` for a program that is left to finish and whose error output only matters at the end.
+pub fn run_quietly(p: Process) -> Finished needs { std.sys.Process, std.sys.Clock } fails { Failure } {
+    run(p, || false, |_line| {})?
+}
+
+/// Starts a program that outlives Nexus, or whose end nobody waits for.
+pub fn start(program: str, args: Vec<str>) needs { std.sys.Process } fails { Failure } {
+    let command = std.sys.command(program)
+    command.args = args.clone()
+    let options = std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true, detached: true }
+    let child = try { std.sys.spawn_io(command, options)? } catch {
+        e => fail .Start { program: program.clone(), reason: reason(e) },
+    }
+    match move child.detach() {
+        .Ok(_) => {}
+        .Err(e) => {
+            let std.sys.IoDetachError { child: left, error: _ } = move e
+            std.sys.IoChild.abort(move left)
+        }
+    }
+}
+
+priv fn reason(e: std.sys.IoError) -> str { nexus.explain(std.sys.io(e.kind, "")) }
+
+priv struct Pump {
+    feeding: bool,
+    sent: u64 = 0,
+    out: Vec<u8> = [],
+    err: Vec<u8> = [],
+    out_open: bool = true,
+    err_open: bool = true,
+    /// How much of `err` has been handed on as lines.
+    reported: u64 = 0,
+}
+
+/// Writes what the child will take, and tells whether there is more to write.
+priv fn Pump.feed(mut s: Pump, mut child: std.sys.IoChild, input: [u8]) -> bool {
+    let wrote = try child.write_some(input[s.sent..input.len])
+    match wrote {
+        .Ok(n) => {
+            s.sent += n
+            s.feeding = s.sent < input.len
+        }
+        // A child that exits without reading its input closes the pipe...
+        .Err(e) => if !(e.kind is .WouldBlock) { s.feeding = false },
+    }
+    s.feeding
+}
+
+/// Reads what either pipe has.
+priv fn Pump.turn(mut s: Pump, mut child: std.sys.IoChild) fails { std.sys.IoError } {
+    if s.out_open {
+        let chunk = std.bytes.Bytes.new()
+        let got = try child.read_stdout_within(mut chunk, BEAT_NS)
+        s.out_open = still_open(got)?
+        keep(mut s.out, chunk)
+    }
+    if s.err_open {
+        let chunk = std.bytes.Bytes.new()
+        let got = try child.read_stderr_within(mut chunk, if s.out_open { 0 } else { BEAT_NS })
+        s.err_open = still_open(got)?
+        keep(mut s.err, chunk)
+    }
+}
+
+priv fn still_open(got: Result<u64, std.sys.IoError>) -> bool fails { std.sys.IoError } {
+    match got {
+        .Ok(n) => n > 0,
+        .Err(e) => if e.kind is .TimedOut | .WouldBlock { true } else { fail e.clone() },
+    }
+}
+
+priv fn keep(mut kept: Vec<u8>, chunk: std.bytes.Bytes) {
+    let bytes = chunk.view_of()
+    let room = MAX_OUTPUT - kept.len()
+    kept.push_bytes(if bytes.len > room { bytes[0..room] } else { bytes })
+}
+
+/// The whole lines the error output gained since the last call.
+priv fn Pump.new_lines(mut s: Pump) -> Vec<str> {
+    let end = s.err.len()
+    while end > s.reported && s.err[end - 1] != 10 { end -= 1 }
+    if end <= s.reported { return [] }
+    let lines = std.text.from_utf8_lossy(s.err.view_range(s.reported, end)).lines()
+    s.reported = end
+    lines
+}

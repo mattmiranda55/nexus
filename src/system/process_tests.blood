@@ -1,0 +1,69 @@
+/// These run `sh`, so they only say anything on macOS and Linux; on Windows they pass untried.
+namespace nexus.process
+
+priv fn sh(script: str, env: Vec<str>) -> Process {
+    let all = env.clone()
+    all.push("PATH=/usr/bin:/bin")
+    Process { program: "sh", args: ["-c", script.clone()], dir: "/", env: all }
+}
+
+test "it feeds input and captures both streams" {
+    provide { std.sys.Host } {
+        if std.os.windows() { return }
+        let p = sh("cat; echo oops >&2; exit 3", [])
+        p.input = "hello"
+        let seen: Vec<str> = []
+        let done = run(p, || false, |line| seen.push(line.clone()))?
+        assert !done.ok
+        assert done.stdout == "hello"
+        assert done.stderr == "oops\n"
+        assert seen == ["oops"]
+    }
+}
+
+test "more than a pipe holds goes both ways" {
+    provide { std.sys.Host } {
+        if std.os.windows() { return }
+        let p = sh("cat", [])
+        p.input = "0123456789abcdef".repeat(40000)
+        assert run_quietly(p)?.stdout.len() == 640000
+    }
+}
+
+test "a timeout kills grandchildren too" {
+    provide { std.sys.Host } {
+        if std.os.windows() { return }
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close()?
+        let marker = dir.join("alive")?
+        let p = sh("(sleep 1; touch '$marker') & wait", [])
+        p.timeout_ms = 200
+        let ran = try run_quietly(p)
+        std.sys.Clock.sleep(std.time.millis(1200))
+        assert ran is .Err(.TimedOut { .. })
+        assert !std.sys.Fs.exists(marker)?
+    }
+}
+
+test "it stops when asked" {
+    provide { std.sys.Host } {
+        if std.os.windows() { return }
+        let asked: u64 = 0
+        let ran = try run(sh("sleep 5", []), || { asked += 1; asked > 3 }, |_line| {})
+        assert ran is .Err(.Stopped)
+    }
+}
+
+test "only the given environment is passed on" {
+    provide { std.sys.Host } {
+        if std.os.windows() { return }
+        assert run_quietly(sh("echo $${HOME-unset}-$$ADDED", ["ADDED=yes"]))?.stdout == "unset-yes\n"
+    }
+}
+
+test "a missing program says which one" {
+    provide { std.sys.Host } {
+        let ran = try run_quietly(Process { program: "/nope/php", dir: "/", env: [] })
+        if ran is .Err(e) { assert e.text().starts_with("Could not start /nope/php") } else { assert false }
+    }
+}
