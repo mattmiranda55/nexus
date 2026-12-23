@@ -32,6 +32,7 @@ jobs:
         run: |
           echo "BLOOD_CC=$PWD/scripts/cc-linux" >> "$GITHUB_ENV"
           echo "CLANG=clang-19" >> "$GITHUB_ENV"
+      - run: blood pkg fetch
       - run: blood test src --skip-tag live
       - run: blood test app --timeout 60
       - run: blood build app --release -o nexus
