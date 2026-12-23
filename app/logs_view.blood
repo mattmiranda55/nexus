@@ -120,7 +120,7 @@ priv fn log_list(mut v: ui.View<Msg>, k: Look, s: App, w: f32, h: f32) {
             for i in first..end {
                 let row = l.rows[i]
                 let entry = l.entries.entries[row.index]
-                let tint = v.style(ui.Style { bg: if entry.level.is_error() { .Some(k.danger.with_alpha(0.08)) } else { .None }, clip_children: true })
+                let tint = v.style(ui.Style { bg: if entry.level.is_error() { .Some(k.tint(k.danger)) } else { .None }, clip_children: true })
                 v.col("entry-${row.id}", ui.Box { w: px(w), h: px(heights[i]), style: tint }) { mut v =>
                     entry_line(mut v, k, entry, row, w, which[i] is .Some(_))
                     if which[i] is .Some(d) { entry_details(mut v, k, s, entry, open[d], folder, w) }

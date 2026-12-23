@@ -145,3 +145,15 @@ test "a shape is suspect after three" {
     queries.drop_front(1)
     assert suspects(queries).is_empty()
 }
+
+test "mail's markdown becomes blocks" {
+    let found = blocks("# Hi\n\nA *b* **c** \\* d\\\ne [f](https://g.h)\n\n- one\n- two\n\n> q\n>\n> r\n\n```\nx\n\n- y\n```\n\n---")
+    assert found.len() == 6
+    assert found[0].kind is .Heading { depth: 1 } && found[0].text == "Hi"
+    assert flat(found[1].text).0 == "A b c * d\ne f"
+    assert flat(found[1].text).1 == ["https://g.h"]
+    assert flat(found[2].text).0 == "• one\n• two"
+    assert found[3].kind is .Quote && found[3].text == "q\n\nr"
+    assert found[4].kind is .Code && found[4].text == "x\n\n- y"
+    assert found[5].kind is .Rule
+}

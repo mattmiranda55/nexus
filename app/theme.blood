@@ -60,6 +60,9 @@ fn Look.of(theme: nexus.store.Theme) -> Look {
 
 fn Look.theme(k: Look) -> ui.tokens.Theme { if k.dark { .Dark } else { .Light } }
 
+/// A hint of `color` behind text. Light on dark is blended much brighter than dark on light.
+fn Look.tint(k: Look, color: ui.Color) -> ui.Color { color.with_alpha(if k.dark { 0.03 } else { 0.1 }) }
+
 fn Look.ink(k: Look, ink: Ink) -> ui.Color {
     match ink {
         .Plain => k.text
@@ -172,7 +175,7 @@ fn choices(mut v: ui.View<Msg>, k: Look, key: str, labels: Vec<str>, selected: O
 
 fn badge(mut v: ui.View<Msg>, key: str, text: str, color: ui.Color) {
     let style = v.style(ui.Style {
-        font: ui.Font.aligned(11.0, ui.FACE_MEDIUM, .Center), color: .Some(color), bg: .Some(color.with_alpha(0.15))
+        font: ui.Font.aligned(11.0, ui.FACE_MEDIUM, .Center), color: .Some(color), bg: .Some(color.with_alpha(0.06))
         corners: .Capsule, pad: ui.Insets { left: 8.0, top: 2.0, right: 8.0, bottom: 2.0 }
     })
     v.text_box(key, text, .Hug, px(18.0), style)
@@ -222,8 +225,25 @@ priv fn blank_words(mut v: ui.View<Msg>, k: Look, glyph: Glyph, title: str, hint
     v.text_box("title", title, .Fill, .Hug, heading)
     let small = v.style(ui.Style { font: ui.Font.aligned(12.5, ui.FACE_REGULAR, .Center), text_align: .Some(.Center), color: .Some(k.muted) })
     v.row("hint-row", ui.Box { justify: .Center }) { mut v =>
-        v.col("hint-box", ui.Box { w: .Fill, max_w: 400.0 }) { mut v => v.text_box("hint", hint, .Fill, .Hug, small) }
+        // Text that wraps by itself isn't centered...
+        v.col("hint", ui.Box { w: .Fill }) { mut v => for line in words_in(hint, 62) { v.text_box(line, line, .Fill, .Hug, small) } }
     }
+}
+
+/// The text in lines of at most `most` letters, where a word fits.
+priv fn words_in(text: str, most: u64) -> Vec<str> {
+    let lines: Vec<str> = []
+    let line = ""
+    for word in text.split(" ") {
+        if !line.is_empty() && line.char_count() + 1 + word.char_count() > most {
+            lines.push(line.clone())
+            line.clear()
+        }
+        if !line.is_empty() { line.push(" ") }
+        line.push(word)
+    }
+    if !line.is_empty() { lines.push(line) }
+    lines
 }
 
 /// How far a pane can scroll, kept inside its content.

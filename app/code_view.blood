@@ -58,6 +58,8 @@ fn key_msg(key: ui.KeyIn, mods: ui.Mods) -> ui.Reply<Msg> {
     match key {
         .Enter => if mods.cmd { .Send(.Run) } else { .Send(.Edit { edit: .NewLine }) }
         .Tab => .Send(.Edit { edit: if shift { .Outdent } else { .Indent } })
+        // The only letter that comes as a key...
+        .Space => if mods.cmd || mods.ctrl { .Pass } else { .Send(.Type { text: " " }) }
         .Backspace => .Send(.Edit { edit: if word { .EraseWord } else { .Erase } })
         .Delete => .Send(.Edit { edit: if word { .DeleteWord } else { .Delete } })
         .Left => .Send(.Move { motion: if word { .WordLeft } else if mods.cmd { .Home } else { .Left }, extend: shift })

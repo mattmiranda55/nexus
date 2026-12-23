@@ -147,9 +147,12 @@ priv fn sidebar(mut v: ui.View<Msg>, k: Look, s: App, h: f32) {
 /// Letters stand in for each language's logo, which are trademarks.
 priv fn language_badge(mut v: ui.View<Msg>, language: nexus.store.Language) {
     let (letters, hue): (str, u32) = match language { .Php => ("php", 0x7a6ab8), .Rust => ("rs", 0xa8653a), .Go => ("go", 0x2f83a8) }
-    let style = v.style(ui.Style { font: ui.Font.aligned(9.5, ui.FACE_MONO, .Center), color: .Some(rgb(0xffffff)), bg: .Some(rgb(hue)), radius: 4.0, pad: ui.Insets { left: 0.0, top: 2.0, right: 0.0, bottom: 2.0 } })
-    v.text_box("language", letters, px(24.0), px(16.0), style)
-    v.decorative()
+    let style = v.style(ui.Style { font: ui.Font.aligned(9.5, ui.FACE_MONO, .Center), color: .Some(rgb(0xffffff)), pad: ui.Insets { left: 0.0, top: 2.0, right: 0.0, bottom: 2.0 } })
+    let plate = v.style(ui.Style { bg: .Some(rgb(hue)), radius: 4.0 })
+    v.stack("language", ui.Box { w: px(24.0), h: px(16.0), style: plate }) { mut v =>
+        v.text_box("letters", letters, px(24.0), px(16.0), style)
+        v.decorative()
+    }
 }
 
 fn home_relative(path: str, home: str) -> str {

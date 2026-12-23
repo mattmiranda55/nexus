@@ -1,0 +1,194 @@
+/// The window without a screen: real clicks and keys, with the answers of the threads made up.
+namespace nexus.app
+
+priv const MAIN: [str; 3] = ["window", "app", "main"]
+
+priv fn shop(id: i64, name: str) -> nexus.store.Project {
+    nexus.store.Project { id, name: name.clone(), path: "/apps/$name", language: .Php, scratch: .Some("1;") }
+}
+
+priv fn with_projects(count: i64) -> App {
+    let projects: Vec<nexus.store.Project> = [shop(i, "shop-$i") for i in 1..count + 1]
+    let settings = nexus.store.Settings { active_project_id: if count > 0 { .Some(count) } else { .None } }
+    let s = App.open(settings, projects, "/home/me", 0)
+    s.jobs.clear()
+    s
+}
+
+priv fn at(names: [str]) -> ui.Id {
+    let id = ui.Id.root()
+    for name in names { id = id.child(name) }
+    id
+}
+
+priv fn opened(s: App) -> ui.Scene<Msg> {
+    let w = ui.Scene.open<Msg>(4096, 1180.0, 760.0)
+    drawn(mut w, s)
+    w
+}
+
+priv fn drawn(mut w: ui.Scene<Msg>, s: App) {
+    let shell = ui.FakeShell {}
+    w.invalidate()
+    let _ = w.step_with(s, mut shell, ui.OutlineText {}, |s, mut v| draw(s, mut v))
+}
+
+priv fn send_in(mut w: ui.Scene<Msg>, mut s: App, ev: ui.Input) {
+    w.input_with(mut s, ev, |s, mut v| draw(s, mut v), |mut s, move msg, move cmds| {
+        s.on(move msg)
+        cmds
+    })
+    drawn(mut w, s)
+}
+
+priv fn shows(w: ui.Scene<Msg>, names: [str]) -> bool { w.rect_of(at(names)) is .Some(_) }
+priv fn press_on(mut w: ui.Scene<Msg>, mut s: App, names: [str]) { send_in(mut w, mut s, .Activate { id: at(names) }) }
+priv fn command(mut w: ui.Scene<Msg>, mut s: App, ch: u32) { send_in(mut w, mut s, .Key { key: .Char { ch }, mods: ui.Mods { cmd: true } }) }
+
+test "without projects it asks for one" {
+    let s = with_projects(0)
+    let w = opened(s)
+    assert shows(w, ["window", "app", "main", "welcome", "blank", "actions", "welcome-add", "action"]) || shows(w, ["window", "app", "main", "welcome", "blank", "actions", "welcome-add"])
+    press_on(mut w, mut s, ["window", "app", "main", "welcome", "blank", "actions", "welcome-add"])
+    assert s.asks.len() == 1
+    assert s.asks[0] is .PickProject
+    // Without file dialogs the path is typed...
+    s.type_path(.None)
+    drawn(mut w, s)
+    assert shows(w, focus_path(s, .Path))
+}
+
+test "typed code is saved and each project keeps its own" {
+    let s = with_projects(2)
+    let w = opened(s)
+    assert shows(w, focus_path(s, .Code))
+    s.on(.Edit { edit: .SelectAll })
+    s.on(.Type { text: "User::all();" })
+    assert s.jobs.is_empty()
+    s.tick(5000 * 1000000)
+    assert s.jobs.len() == 1
+    assert s.jobs[0] is .SaveCode { id, code } && id == 2 && code == "User::all();"
+    s.on(.Project { id: 1 })
+    assert s.at() is .Some(i) && s.tinkers[i].code.text == "1;"
+    s.on(.Project { id: 2 })
+    assert s.at() is .Some(i) && s.tinkers[i].code.text == "User::all();"
+}
+
+test "closing the window saves what was just typed" {
+    let s = with_projects(1)
+    s.on(.Type { text: "x" })
+    s.finish()
+    assert s.jobs.any(|j| j is .SaveCode { .. })
+}
+
+test "the shortcut runs the code and its result shows" {
+    let s = with_projects(1)
+    let w = opened(s)
+    send_in(mut w, mut s, .Key { key: .Enter, mods: ui.Mods { cmd: true } })
+    assert s.jobs.len() == 1
+    assert s.jobs[0] is .Run { project, code, .. } && project.id == 1 && code == "1;"
+    let runs = s.wanted_runs()
+    assert runs.len() == 1
+    // Only its own answer ends a run...
+    s.got(.Ran { serial: runs[0] + 9, outcome: nexus.tinker.Outcome { ok: true, raw: "no", envelope: .None, elapsed_ms: 1, logs: [] } })
+    assert s.wanted_runs().len() == 1
+    s.got(.Ran { serial: runs[0], outcome: nexus.tinker.Outcome { ok: false, raw: "Boom", envelope: .None, elapsed_ms: 12, logs: [] } })
+    assert s.wanted_runs().is_empty()
+    assert s.at() is .Some(i) && s.tinkers[i].result is .Some(r) && r.raw == "Boom"
+    drawn(mut w, s)
+}
+
+test "stopping a run lets go of it at once" {
+    let s = with_projects(1)
+    s.on(.Run)
+    s.on(.Stop)
+    assert s.wanted_runs().is_empty()
+}
+
+test "the log is followed only for the open project" {
+    let s = with_projects(2)
+    let text = "[2026-01-02 03:04:05] local.ERROR: Card declined\n[2026-01-02 03:04:06] local.INFO: Fine\n"
+    let first = s.logs.serial
+    s.got(.Log { serial: first, updates: [.Opened { path: "/a.log", recent: text.clone() }] })
+    assert s.logs.rows.len() == 2
+    s.on(.Show { tab: .Logs })
+    let w = opened(s)
+    assert shows(w, ["window", "app", "main", "logs"])
+    s.on(.Project { id: 1 })
+    assert s.logs.rows.is_empty()
+    s.got(.Log { serial: first, updates: [.Text { text }] })
+    assert s.logs.rows.is_empty()
+}
+
+test "a project is only removed after confirming" {
+    let s = with_projects(1)
+    let w = opened(s)
+    s.on(.Ask { dialog: .RemoveProject { id: 1 } })
+    drawn(mut w, s)
+    assert s.jobs.is_empty()
+    send_in(mut w, mut s, .Key { key: .Escape, mods: ui.Mods {} })
+    assert s.dialog is .None
+    assert s.jobs.is_empty()
+    s.on(.Ask { dialog: .RemoveProject { id: 1 } })
+    s.on(.Confirm)
+    assert s.jobs.len() == 1
+    assert s.jobs[0] is .RemoveProject { id } && id == 1
+    s.got(.Projects { projects: [], open: .None })
+    assert s.projects.is_empty()
+    assert s.active() is .None
+}
+
+test "shortcuts open every place" {
+    let s = with_projects(1)
+    let w = opened(s)
+    command(mut w, mut s, 50)
+    assert s.tab is .Logs
+    command(mut w, mut s, 51)
+    assert s.place is .Mail
+    command(mut w, mut s, 49)
+    assert s.place is .Project && s.tab is .Tinker
+    command(mut w, mut s, 98)
+    assert !s.sidebar
+    command(mut w, mut s, 44)
+    assert s.dialog is .Some(.Settings)
+    assert shows(w, ["window", "settings-dialog"]) || shows(w, ["window", "settings"])
+}
+
+test "only safe links open" {
+    let s = with_projects(1)
+    s.on(.Link { url: "file:///etc/passwd" })
+    s.on(.Link { url: "javascript:alert(1)" })
+    assert s.asks.is_empty()
+    s.on(.Link { url: "https://example.com" })
+    assert s.asks.len() == 1
+}
+
+test "jobs reach the database in order" {
+    provide { std.sys.Host, http.DnsLookup, http.Client.Stub(.{}), sql.sqlite.Memory } {
+        nexus.store.migrate()?
+        let folder = std.r#test.TempDir.new()?
+        defer folder.close()?
+        std.sys.Fs.write(nexus.join(folder.path(), "composer.json"), std.bytes.of_str("{\"require\":{\"laravel/framework\":\"^12.0\"}}"))?
+        std.sys.Fs.write(nexus.join(folder.path(), "artisan"), std.bytes.of_str("<?php"))?
+        let m = nexus.Machine.from_vars([("NEXUS_DATA_DIR", folder.path())], "/tmp")
+        let jobs = std.sync.Channel.unbounded<Job>()
+        let replies = std.sync.Channel.unbounded<Reply>()
+        let wanted = std.sync.Mutex.new(Wanted {})
+        let _ = jobs.send(.AddProject { path: folder.path() })
+        let _ = jobs.send(.SaveCode { id: 1, code: "one" })
+        let _ = jobs.send(.SaveCode { id: 1, code: "two" })
+        let _ = jobs.send(.AddProject { path: "/nowhere" })
+        jobs.close()
+        work(jobs, replies, wanted, m)
+        let got: Vec<Reply> = []
+        let count = replies.drain(mut got)
+        jobs.release()
+        replies.close()
+        replies.release()
+        let _ = wanted.into_inner()
+        assert count == 4
+        assert got[0] is .Projects { projects, open } && projects.len() == 1 && open == .Some(1)
+        assert got[3] is .Failed { .. }
+        assert nexus.store.project(1)? is .Some(p) && p.scratch == .Some("two")
+    }
+}

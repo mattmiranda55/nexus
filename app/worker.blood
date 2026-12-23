@@ -101,6 +101,9 @@ priv fn perform(job: Job, replies: std.sync.Channel<Reply>, w: std.sync.Mutex<Wa
         }
         .OpenMail { server, id } => {
             let message = try { server.message(id)? } catch { e => fail Broken { title: OPEN_FAILED, text: e.reason.clone() } }
+            // The font draws a carriage return as a box...
+            if message.text is .Some(text) { message.text = .Some(text.replace("\r\n", "\n")) }
+            message.source = message.source.replace("\r\n", "\n")
             let markdown = if message.html is .Some(html) { nexus.mail.markdown(html) } else { "" }
             let at = when(message.date, std.sys.Clock.wall())
             say(replies, .Mail { id: id.clone(), message: move message, markdown, when: at })
