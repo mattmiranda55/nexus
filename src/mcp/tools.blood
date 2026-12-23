@@ -1,0 +1,191 @@
+namespace nexus.mcp
+
+/// How many characters of a message's body are returned.
+priv const LONGEST_BODY: u64 = 50000
+
+priv const PROJECT: str = "\"project\":{\"type\":\"string\",\"description\":\"A project's name, path or id, from `list_projects`. The one open in Nexus by default.\"}"
+
+/// Every tool, as `tools/list` returns them.
+fn tools() -> str {
+    let logs = "$PROJECT,\"file\":{\"type\":\"string\",\"description\":\"A file name from `list_log_files`. The newest by default.\"},\"level\":{\"type\":\"string\",\"description\":\"The least severe level to return: trace, debug, info, notice, warning, error, critical, alert or emergency.\"},\"search\":{\"type\":\"string\",\"description\":\"Only entries that contain this text, ignoring case.\"},\"limit\":{\"type\":\"integer\",\"minimum\":0,\"description\":\"How many of the newest entries to return, at most 500. 50 by default.\"},\"details\":{\"type\":\"boolean\",\"default\":false,\"description\":\"Include stack traces and other lines below an entry's message. Off by default, as they're long.\"}"
+    let emails = "\"search\":{\"type\":\"string\",\"description\":\"Only messages whose subject, sender or recipient contains this text, ignoring case.\"},\"project\":{\"type\":\"string\",\"description\":\"Only messages sent from this project's `MAIL_FROM_ADDRESS`. A name, path or id.\"},\"limit\":{\"type\":\"integer\",\"minimum\":0,\"description\":\"How many of the newest messages to return, at most 200. 25 by default.\"}"
+    let email = "\"id\":{\"type\":\"string\",\"description\":\"An id from `list_emails`.\"},\"body\":{\"type\":\"string\",\"enum\":[\"text\",\"html\",\"source\"],\"default\":\"text\",\"description\":\"Which form of the body to return: the plain text (or the HTML as Markdown when it has none), the HTML, or the whole message with its headers.\"}"
+    let all: Vec<str> = [
+        tool("list_projects", "List the Laravel projects registered in Nexus", "", "")
+        tool("list_log_files", "List a project's Laravel log files, newest first", PROJECT, "")
+        tool("read_logs", "Read a project's newest Laravel log entries, oldest first, optionally by level or text", logs, "")
+        tool("list_emails", "List the newest emails that local apps sent to the running mail server (smtp4dev, Mailpit or MailHog)", emails, "")
+        tool("read_email", "Read one email as text, HTML or source. It isn't marked as read.", email, "\"id\"")
+    ]
+    "[${std.text.join(all, ",")}]"
+}
+
+priv fn tool(name: str, description: str, properties: str, required: str) -> str {
+    "{\"name\":\"$name\",\"description\":${std.json.encode(description)},\"inputSchema\":{\"type\":\"object\",\"properties\":{$properties},\"required\":[$required]},\"annotations\":{\"readOnlyHint\":true}}"
+}
+
+/// Runs the tool that `params` names.
+/// Its answer is JSON.
+fn call(machine: nexus.Machine, params: Params) -> str needs { sql.Db, std.sys.Fs, http.Client } fails { Wrong } {
+    try {
+        match params.tool {
+            "list_projects" => list_projects()?
+            "list_log_files" => list_log_files(params)?
+            "read_logs" => read_logs(params)?
+            "list_emails" => list_emails(machine, params)?
+            "read_email" => read_email(machine, params)?
+            _ => fail Wrong { reason: "There is no tool called ${params.tool}." },
+        }
+    } catch {
+        Wrong { reason } => fail Wrong { reason },
+        nexus.mail.Failure { reason } => fail Wrong { reason },
+        std.sys.IoError { kind, path } => fail Wrong { reason: nexus.explain(std.sys.IoError { kind, path }) },
+        e => fail Wrong { reason: nexus.store.explain(e) },
+    }
+}
+
+priv fn list_projects() -> str needs { sql.Db } fails { sql.Error } {
+    let active = nexus.store.settings()?.active_project_id
+    let found: Vec<str> = []
+    for project in nexus.store.projects()? {
+        found.push(object([
+            ("id", number(project.id)), ("name", text(project.name)), ("path", text(project.path))
+            ("language", text(project.language.name())), ("active", yes(active == .Some(project.id)))
+        ]))
+    }
+    object([("projects", list(found))])
+}
+
+priv fn list_log_files(params: Params) -> str needs { sql.Db, std.sys.Fs } fails { Wrong, sql.Error } {
+    let project = find_project(params.project)?
+    let found: Vec<str> = []
+    for file in nexus.logs.files(project.path) {
+        found.push(object([
+            ("file", text(nexus.file_name(file.path))), ("bytes", number(file.size.to_i64()))
+            ("modified", time(.Some(.{ ns: file.modified })))
+        ]))
+    }
+    object([("project", text(project.name)), ("files", list(found))])
+}
+
+priv fn read_logs(params: Params) -> str needs { sql.Db, std.sys.Fs } fails { Wrong, sql.Error, std.sys.IoError } {
+    let project = find_project(params.project)?
+    let level: Option<nexus.logs.Level> = .None
+    if params.level is .Some(name) {
+        level = nexus.logs.level_named(name)
+        if level is .None { fail Wrong { reason: "$name isn't a log level" } }
+    }
+    // Matched against the project's logs, never joined to a path, so it can't leave them...
+    let files = nexus.logs.files(project.path)
+    let at = files.find_index(|file| if params.file is .Some(wanted) { nexus.file_name(file.path) == wanted } else { true })
+    let .Some(index) = at else { fail Wrong { reason: "${project.name} has no such log" } }
+    let path = files[index].path.clone()
+    let entries: Vec<str> = []
+    for entry in nexus.logs.read_recent(path, level, params.search ?? "", at_most(params.limit ?? 50, 500))? { entries.push(log_entry(entry, params.details)) }
+    object([("project", text(project.name)), ("file", text(nexus.file_name(path))), ("entries", list(entries))])
+}
+
+priv fn list_emails(machine: nexus.Machine, params: Params) -> str
+    needs { sql.Db, std.sys.Fs, http.Client } fails { Wrong, sql.Error, nexus.mail.Failure }
+{
+    let server = running_server(machine)?
+    let sender = ""
+    if params.project is .Some(_) {
+        let project = find_project(params.project)?
+        sender = nexus.mail.sender(project) ?? fail Wrong { reason: "${project.name} has no MAIL_FROM_ADDRESS to recognise its mail by" }
+    }
+    let limit = at_most(params.limit ?? 25, nexus.mail.SHOWN)
+    let found: Vec<str> = []
+    for message in server.messages(machine.data)? {
+        if found.len() >= limit { break }
+        if !sender.is_empty() && !message.from.address.eq_ignore_ascii_case(sender) { continue }
+        if !message.matches(params.search ?? "") { continue }
+        found.push(object([
+            ("id", text(message.id)), ("subject", text(message.subject)), ("from", text(message.from.text())), ("to", people(message.to))
+            ("date", time(message.date)), ("read", yes(message.read))
+        ]))
+    }
+    object([("server", text(server.kind.label())), ("url", text(server.url)), ("emails", list(found))])
+}
+
+priv fn read_email(machine: nexus.Machine, params: Params) -> str
+    needs { sql.Db, http.Client } fails { Wrong, sql.Error, nexus.mail.Failure }
+{
+    if params.id.is_empty() { fail Wrong { reason: "Which one? Give an id from list_emails." } }
+    let message = running_server(machine)?.message(params.id)?
+    let body: Option<str> = match params.body {
+        "text" => if message.text is .Some(_) { message.text.clone() } else if message.html is .Some(html) { .Some(nexus.mail.markdown(html)) } else { .None }
+        "html" => message.html.clone()
+        "source" => .Some(message.source.clone())
+        _ => fail Wrong { reason: "${params.body} isn't a form of the body: text, html or source" },
+    }
+    let empty = body is .None
+    let whole = body ?? ""
+    let shown = first_characters(whole, LONGEST_BODY)
+    let files: Vec<str> = []
+    for file in message.attachments {
+        files.push(object([("name", text(file.name)), ("type", text(file.content_type)), ("bytes", number(file.bytes.len().to_i64()))]))
+    }
+    object([
+        ("id", text(params.id)), ("subject", text(message.subject)), ("from", text(message.from.text())), ("to", people(message.to)), ("cc", people(message.cc))
+        ("date", time(message.date)), ("attachments", list(files)), ("body", if empty { "null" } else { text(shown) })
+        ("truncated", yes(shown.len() != whole.len()))
+    ])
+}
+
+/// The server to read. Starting Mailpit is up to the window.
+priv fn running_server(machine: nexus.Machine) -> nexus.mail.Server needs { sql.Db, http.Client } fails { Wrong, sql.Error } {
+    nexus.mail.detect(nexus.mail.Config.of(machine), nexus.store.settings()?).active ?? fail Wrong { reason: nexus.mail.NO_SERVER }
+}
+
+priv fn find_project(wanted: Option<str>) -> nexus.store.Project needs { sql.Db } fails { Wrong, sql.Error } {
+    let projects = nexus.store.projects()?
+    let .Some(name) = wanted else {
+        let active = nexus.store.settings()?.active_project_id
+        return projects.find(|project| active == .Some(project.id)) ?? fail Wrong { reason: "No project is open in Nexus. Name one from list_projects." }
+    }
+    let path = nexus.join(name, ".")
+    let named = projects.filter { project => "${project.id}" == name || project.name.eq_ignore_ascii_case(name) || project.path == name || project.path == path }
+    if named.len() > 1 { fail Wrong { reason: "Several projects are called $name. Use an id instead." } }
+    if named.is_empty() { fail Wrong { reason: "No project in Nexus is called $name. list_projects has them all." } }
+    named[0].clone()
+}
+
+priv fn log_entry(entry: nexus.logs.Entry, details: bool) -> str {
+    let fields: Vec<(str, str)> = [("time", text(entry.time)), ("level", text(entry.level.name())), ("message", text(entry.message))]
+    if !entry.source.is_empty() { fields.push(("source", text(entry.source))) }
+    if !entry.details.is_empty() {
+        fields.push(if details { ("details", text(std.text.join(entry.details, "\n"))) } else { ("detail_lines", number(entry.details.len().to_i64())) })
+    }
+    object(fields)
+}
+
+// JSON
+
+priv fn object(fields: Vec<(str, str)>) -> str { "{${std.text.join(["\"${field.0}\":${field.1}" for field in fields], ",")}}" }
+
+priv fn list(items: Vec<str>) -> str { "[${std.text.join(items, ",")}]" }
+
+priv fn text(value: str) -> str { std.json.encode(value) }
+
+priv fn number(value: i64) -> str { "$value" }
+
+priv fn yes(value: bool) -> str { "$value" }
+
+priv fn time(value: Option<std.time.Timestamp>) -> str {
+    if value is .Some(at) { text(std.time.format_rfc3339(at)) } else { "null" }
+}
+
+priv fn people(all: Vec<nexus.mail.Person>) -> str { list([text(person.text()) for person in all]) }
+
+priv fn at_most(n: u64, most: u64) -> u64 { if n < most { n } else { most } }
+
+priv fn first_characters(whole: str, count: u64) -> str {
+    let at: u64 = 0
+    let seen: u64 = 0
+    while at < whole.len() && seen < count {
+        at += std.text.scalar_len(whole.byte(at))
+        seen += 1
+    }
+    nexus.cut(whole, 0, at)
+}

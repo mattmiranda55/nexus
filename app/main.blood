@@ -1,5 +1,13 @@
+/// `nexus` opens the window, and `nexus <command>` runs a console command, such as `mcp:serve`.
 namespace nexus.app
 
-pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
-    std.sys.Stdio.write_out("nexus\n")?
+pub fn main() -> u8 {
+    provide { std.sys.Host, http.DnsLookup } {
+        let args = std.os.args()
+        let machine = nexus.Machine.detect()
+        // Local mail servers have no certificate, and private addresses...
+        provide { http.ClientFetch(.{ allow_http: true, allow_private_ips: true }) } {
+            nexus.console.run(nexus.console.parse(args), machine, std.sys.Fs.resolve(".") ?? ".")
+        }
+    }
 }

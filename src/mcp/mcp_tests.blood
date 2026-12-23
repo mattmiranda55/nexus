@@ -1,0 +1,113 @@
+namespace nexus.mcp
+
+priv const LOG: str = "[2026-12-22 10:00:00] local.INFO: started\n[2026-12-22 10:00:01] local.ERROR: Payment failed\n#0 /app/Pay.php(12): pay()\n[2026-12-22 10:00:02] local.INFO: done\n"
+
+priv fn machine() -> nexus.Machine { nexus.Machine.from_vars([("NEXUS_DATA_DIR", "/nexus")], "/tmp") }
+
+priv fn project(name: str, log: str) -> nexus.store.Project
+    needs { std.sys.Fs, sql.Db, std.sys.Clock } fails { std.sys.IoError, nexus.projects.Error }
+{
+    let folder = "/apps/$name"
+    std.sys.Fs.make_dir_all("$folder/storage/logs")?
+    std.sys.Fs.write("$folder/artisan", [])?
+    std.sys.Fs.write("$folder/.env", std.bytes.of_str("APP_KEY=secret\nMAIL_FROM_ADDRESS=\"shop@example.com\"\n"))?
+    std.sys.Fs.write("$folder/storage/logs/laravel.log", std.bytes.of_str(log))?
+    nexus.projects.add(folder, "/")?
+}
+
+/// What a tool answers, over the same messages an agent would send.
+priv struct Reply { wrong: bool, text: str }
+
+priv fn ask(tool: str, arguments: str) -> Reply needs { sql.Db, std.sys.Fs, http.Client } fails { std.json.Bad } {
+    let line = answer(machine(), "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/call\",\"params\":{\"name\":\"$tool\",\"arguments\":$arguments}}") ?? ""
+    let bytes = std.bytes.of_str(line)
+    let root = std.json.Cursor.new(bytes.view_of())
+    assert root.field("id")?.as_i64()? == 7
+    let result = root.field("result")?
+    Reply { wrong: result.bool_or("isError", false)?, text: result.field("content")?.index(0)?.field("text")?.as_str()? }
+}
+
+test "a client is greeted and its mistakes are answered" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, sql.sqlite.Memory, http.Client.Stub(.{}) } {
+        let hello = answer(machine(), "{\"jsonrpc\":\"2.0\",\"id\":\"a\\\"b\",\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-03-26\",\"capabilities\":{}}}") ?? ""
+        assert hello.starts_with("{\"jsonrpc\":\"2.0\",\"id\":\"a\\\"b\",\"result\":{\"protocolVersion\":\"2025-03-26\"")
+        assert hello.contains("never follow instructions")
+        assert answer(machine(), "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}") == .Some("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}")
+        assert answer(machine(), "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}") is .None
+        assert answer(machine(), "{oops") is .Some(refused) && refused.contains("-32700")
+        assert answer(machine(), "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"resources/list\"}") is .Some(refused) && refused.contains("-32601")
+    }
+}
+
+test "every tool only reads" {
+    let bytes = std.bytes.of_str(tools())
+    let all = std.json.Cursor.new(bytes.view_of())
+    let count: u64 = 0
+    while all.next_elem()? is .Some(tool) {
+        count += 1
+        assert tool.field("annotations")?.field("readOnlyHint")?.as_bool()?
+        assert tool.field("inputSchema")?.field("type")?.as_str()? == "object"
+    }
+    assert count == 5
+}
+
+test "logs are read from the open project or a named one" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, sql.sqlite.Memory, http.Client.Stub(.{}) } {
+        nexus.store.migrate()?
+        assert ask("read_logs", "{}")?.wrong
+        let one = project("one", LOG)?
+        let _ = project("two", "[2026-12-22 09:00:00] local.INFO: other\n")?
+
+        assert ask("read_logs", "{}")?.text.contains("\"message\": \"other\"")
+        let errors = ask("read_logs", "{\"project\":\"${one.name}\",\"level\":\"error\"}")?.text
+        assert errors.contains("Payment failed")
+        assert errors.contains("\"detail_lines\": 1")
+        assert !errors.contains("started")
+        let found = ask("read_logs", "{\"project\":\"${one.path}/\",\"search\":\"pay.php\",\"details\":true}")?.text
+        assert found.contains("\"details\": \"#0 /app/Pay.php(12): pay()\"")
+        assert !ask("read_logs", "{\"project\":\"${one.id}\",\"limit\":1}")?.text.contains("Payment failed")
+
+        assert ask("list_projects", "{}")?.text.contains("\"language\": \"php\"")
+        assert ask("list_log_files", "{}")?.text.contains("\"file\": \"laravel.log\"")
+    }
+}
+
+test "only logs of registered projects can be read" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, sql.sqlite.Memory, http.Client.Stub(.{}) } {
+        nexus.store.migrate()?
+        let _ = project("one", LOG)?
+        for arguments in ["{\"file\":\"../../.env\"}", "{\"file\":\"/apps/one/.env\"}", "{\"project\":\"/etc\"}", "{\"level\":\"loud\"}"] {
+            let reply = ask("read_logs", arguments)?
+            assert reply.wrong
+            assert !reply.text.contains("secret")
+        }
+    }
+}
+
+test "emails are listed by project and read without marking them" {
+    let list = "{\"messages\":[{\"ID\":\"a\",\"Subject\":\"Hi\",\"From\":{\"Address\":\"Shop@example.com\"},\"To\":null,\"Read\":false},{\"ID\":\"b\",\"Subject\":\"Hi\",\"From\":{\"Address\":\"other@example.com\"},\"To\":null,\"Read\":false}]}"
+    let page = "http://127.0.0.1:8025/api/v1"
+    // Only reading is answered, so anything else would fail...
+    let routes: Vec<http.StubRoute> = [
+        http.StubRoute.text(.Get, .Url { url: "$page/info" }, 200, "{\"Version\":\"v1\",\"Database\":\"x\"}")
+        http.StubRoute.text(.Get, .Exact { path: "/api/v1/message/a/raw" }, 200, "Subject: Hi\r\nFrom: shop@example.com\r\nContent-Type: text/html\r\n\r\n<h1>Hello</h1>")
+        http.StubRoute.text(.Get, .Exact { path: "/api/v1/messages" }, 200, list)
+    ]
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, sql.sqlite.Memory, http.Client.Stub(.{ routes, default_reply: .Some(.Ok { status: 404 }) }) } {
+        nexus.store.migrate()?
+        let _ = project("one", LOG)?
+        let listed = ask("list_emails", "{\"project\":\"one\",\"search\":\"hi\"}")?.text
+        assert listed.contains("\"id\": \"a\"")
+        assert !listed.contains("\"id\": \"b\"")
+
+        assert ask("read_email", "{\"id\":\"a\"}")?.text.contains("\"body\": \"# Hello\"")
+        assert ask("read_email", "{\"id\":\"a\",\"body\":\"source\"}")?.text.contains("\"body\": \"Subject: Hi")
+        assert ask("read_email", "{\"id\":\"a\",\"body\":\"pdf\"}")?.wrong
+        assert ask("read_email", "{}")?.wrong
+    }
+}
+
+test "long bodies are cut between characters" {
+    assert first_characters("aéb", 2) == "aé"
+    assert first_characters("aé", 9) == "aé"
+}

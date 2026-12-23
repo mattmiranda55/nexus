@@ -1,0 +1,92 @@
+/// The commands `nexus` has in a terminal.
+namespace nexus.console
+
+pub const HELP: str = "Nexus, for Laravel developers.\n\nUsage:\n  nexus                       Open the window\n  nexus mcp:serve             Serve the logs and mail to an agent over MCP, on standard input and output\n  nexus projects:add [path]   Add a Laravel project to Nexus and open it there (this folder by default)\n\nOptions:\n  -h, --help\n  -V, --version\n"
+
+@derive(Eq, Show)
+pub enum Command {
+    Window,
+    Help,
+    Version,
+    ServeMcp,
+    AddProject { path: str },
+    /// Something `nexus` can't do.
+    Unknown { name: str },
+}
+
+/// What the arguments after the program's name ask for. The system may add options of its own when
+/// it opens an app, so those open the window.
+pub fn parse(args: Vec<str>) -> Command {
+    if args.is_empty() { return .Window }
+    match args[0] {
+        "-h" | "--help" | "help" => .Help
+        "-V" | "--version" => .Version
+        "mcp:serve" => .ServeMcp
+        "projects:add" => .AddProject { path: if args.len() > 1 { args[1].clone() } else { "." } }
+        _ => if args[0].starts_with("-") { .Window } else { .Unknown { name: args[0].clone() } }
+    }
+}
+
+/// Runs a command and returns its exit code. `here` is the folder it was started in.
+pub fn run(command: Command, machine: nexus.Machine, here: str) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, http.Client } {
+    let ran = try execute(command, machine, here)
+    if ran is .Err(e) {
+        std.sys.Stdio.eprintln(e.reason)
+        return 1
+    }
+    0
+}
+
+/// Why a command didn't do what it should, in words for a person.
+@derive(Eq, Show)
+pub struct Refused { pub reason: str }
+
+priv fn execute(command: Command, machine: nexus.Machine, here: str) needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, http.Client } fails { Refused } {
+    match command {
+        .Window | .Help => say(HELP)?
+        .Version => say("nexus ${nexus.mcp.VERSION}\n")?
+        .Unknown { name } => fail Refused { reason: "There is no command called $name. See nexus --help." },
+        .ServeMcp => {
+            ready(machine)?
+            try { nexus.mcp.serve(machine)? } catch { e => fail Refused { reason: nexus.explain(e) } }
+        }
+        .AddProject { path } => {
+            ready(machine)?
+            let project = add(machine, path, here)?
+            say("Added ${project.name}, a ${project.language.label()} project.\n")?
+        }
+    }
+}
+
+priv fn say(text: str) needs { std.sys.Stdio } fails { Refused } {
+    try { std.sys.Stdio.write_out(text)? } catch { e => fail Refused { reason: nexus.explain(e) } }
+}
+
+/// Registers a project and makes it the open one.
+pub fn add(machine: nexus.Machine, path: str, here: str) -> nexus.store.Project needs { std.sys.Fs, std.sys.Clock } fails { Refused } {
+    try {
+        provide { sql.sqlite.Open(machine.database(), .{}) } {
+            try { nexus.projects.add(path, here)? } catch { e => fail Refused { reason: e.text() } }
+        }
+    } catch {
+        Refused { reason } => fail Refused { reason },
+        e => fail Refused { reason: nexus.store.explain(e) },
+    }
+}
+
+/// Creates what isn't there yet, whichever of Nexus's processes comes first.
+pub fn ready(machine: nexus.Machine) needs { std.sys.Fs, std.sys.Clock } fails { Refused } {
+    try { machine.prepare()? } catch { e => fail Refused { reason: nexus.explain(e) } }
+    try { provide { sql.sqlite.Open(machine.database(), .{}) } { nexus.store.migrate()? } } catch {
+        e => fail Refused { reason: nexus.store.explain(e) },
+    }
+}
+
+test "arguments choose what to do" {
+    assert parse([]) is .Window
+    assert parse(["-psn_0_1"]) is .Window
+    assert parse(["projects:add"]) == .AddProject { path: "." }
+    assert parse(["projects:add", "/shop"]) == .AddProject { path: "/shop" }
+    assert parse(["mcp:serve"]) is .ServeMcp
+    assert parse(["tinker"]) == .Unknown { name: "tinker" }
+}

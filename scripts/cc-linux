@@ -1,0 +1,15 @@
+#!/bin/sh
+# The C compiler for building the window on Linux: BLOOD_CC="$PWD/scripts/cc-linux" blood build app
+#
+# Blood 0.0.20 refuses inline assembly in packages it fetches, and on Linux its own `ui` package
+# uses some to name the libraries it needs. Without __ELF__ it leaves that out, so they're named here.
+case " $* " in
+*" -c "* | *" -E "* | *" -fsyntax-only "*) exec "${CLANG:-clang}" -U__ELF__ "$@" ;;
+esac
+
+libraries=""
+for name in wayland-client xkbcommon xcb xcb-randr harfbuzz fontconfig freetype2 dbus-1; do
+    libraries="$libraries $(pkg-config --libs "$name" 2>/dev/null)"
+done
+# shellcheck disable=SC2086
+exec "${CLANG:-clang}" "$@" -L/usr/local/lib -Wl,-rpath,/usr/local/lib -Wl,--as-needed $libraries -lwgpu_native
