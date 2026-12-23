@@ -5,9 +5,11 @@ A desktop companion for Laravel development. Point it at your Laravel apps, in
 for the mail they send. AI agents can read the same logs and mail over
 [MCP](#mcp-server).
 
-One native program for macOS, Windows and Linux, built with
-[Laravel for Rust](https://crates.io/crates/laravel-rust) and
-[Rune](https://github.com/anomalyco/rune).
+One native program, written in [Blood](https://github.com/anomalyco/blood).
+
+> [!WARNING]
+> This branch is an experiment: Nexus rewritten from Rust to Blood, which is in alpha.
+> [What differs](#what-differs-from-the-rust-version) lists what it can't do yet.
 
 ![Tinker with a query's result as a table](docs/tinker.png)
 
@@ -94,18 +96,37 @@ to the model it uses.
 
 ## Install
 
-Version tags build installers for macOS (`.dmg`), Windows (setup `.exe`, `.zip`)
-and Linux (`.deb`, `.tar.gz`), published under
-[Releases](https://github.com/mattmiranda55/nexus/releases). They aren't signed,
-so macOS and Windows warn before opening them the first time.
+There are no installers. CI keeps the program it built for Linux, macOS (Apple
+silicon) and Windows with each run.
 
-To build it yourself you need [Rust](https://rustup.rs), which picks the version
-in `rust-toolchain.toml`, and a C compiler (Xcode's command line tools, Visual
-Studio's C++ build tools, or `build-essential`).
+To build it yourself on Ubuntu 24.04 or an Apple silicon Mac, this installs Blood
+0.0.20 in `~/.blood`, and on Linux also Clang 19, the libraries the window needs
+and [wgpu-native](https://github.com/gfx-rs/wgpu-native):
 
 ```bash
-cargo run --release
+scripts/install-blood
 ```
+
+```bash
+export PATH="$HOME/.blood/bin:$PATH"
+```
+
+```bash
+blood pkg fetch
+```
+
+On Linux only, use the wrapper that gets Blood's own window library to compile:
+
+```bash
+export BLOOD_CC="$PWD/scripts/cc-linux" CLANG=clang-19
+```
+
+```bash
+blood build app --release -o nexus
+```
+
+Blood has no compiler to download for Windows, so the Windows program is compiled
+on Linux and finished on Windows. `.github/workflows/ci.yml` shows how.
 
 To run code in a project you also need its language's tools: PHP, Cargo or Go.
 
@@ -114,6 +135,15 @@ Add projects with **+** in the sidebar, or from a terminal:
 ```bash
 nexus projects:add path/to/project
 ```
+
+## What differs from the Rust version
+
+- On Linux, Blood has no file dialogs and no notifications. You type paths instead.
+- A project's menu is a button, as Blood doesn't report right clicks.
+- Text in results, logs and mail can't be selected. There are buttons to copy it.
+- The theme is dark or light, without following the system.
+- Fonts are the system's, as Blood can't bring its own.
+- Downloading Mailpit shows no progress.
 
 ### Environment variables
 
@@ -133,28 +163,20 @@ Without `NEXUS_DATA_DIR`, data lives in `~/Library/Application Support/Nexus`,
 ## Development
 
 ```bash
-cargo run
+blood test src --skip-tag live
 ```
 
 ```bash
-cargo test
+blood test app
 ```
 
 ```bash
-cargo clippy --all-targets -- -D warnings
+blood lint app
 ```
 
 [CLAUDE.md](CLAUDE.md) explains the architecture and the rules a change has to
-follow. CI runs the checks on macOS, Windows and Linux, and builds the
-installers on `master` and version tags.
-
-The window and the backend meet in
-[rune-laravel](https://github.com/mattmiranda55/rune-laravel), a small library
-for using Laravel for Rust from a Rune app.
-
-Laravel for Rust and Rune are both young (0.x), so their versions are pinned.
+follow.
 
 ## License
 
-[MIT](LICENSE). The bundled [Paper Mono](https://github.com/paper-design/paper-mono)
-font is under the [SIL Open Font License](resources/fonts/paper-mono/OFL.txt).
+[MIT](LICENSE).

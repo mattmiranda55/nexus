@@ -81,3 +81,14 @@ test "a real mailpit" {
         assert nexus.mail.detect(config, nexus.store.Settings {}).active is .None
     }
 }
+
+@tag("live", "live-download")
+test "the real release downloads" {
+    provide { std.sys.Host, http.DnsLookup, http.ClientFetch(.{ allow_http: true, allow_private_ips: true }) } {
+        let folder = std.r#test.TempDir.new()?
+        defer folder.close()?
+        let m = nexus.Machine.from_vars([("NEXUS_DATA_DIR", folder.path())], "/tmp")
+        download(m)?
+        assert installed(m) is .Some(_)
+    }
+}
