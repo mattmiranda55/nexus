@@ -35,13 +35,11 @@ struct Broken { title: str, text: str }
 
 /// Does jobs until the channel closes.
 fn work(jobs: std.sync.Channel<Job>, replies: std.sync.Channel<Reply>, w: std.sync.Mutex<Wanted>, m: nexus.Machine)
-    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, http.Client }
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, http.Client, sql.Db }
 {
     loop {
         let job = (try jobs.recv()).ok() ?? return
-        try {
-            provide { sql.sqlite.Open(m.database(), .{}) } { perform(job, replies, w, m)? }
-        } catch {
+        try { perform(job, replies, w, m)? } catch {
             Broken { title, text } => say(replies, .Failed { title: title.clone(), text: text.clone() }),
             e => say(replies, .Failed { title: "Nexus's database didn't answer", text: nexus.store.explain(e) }),
         }

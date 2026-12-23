@@ -64,21 +64,30 @@ priv fn say(text: str) needs { std.sys.Stdio } fails { Refused } {
 
 /// Registers a project and makes it the open one.
 pub fn add(machine: nexus.Machine, path: str, here: str) -> nexus.store.Project needs { std.sys.Fs, std.sys.Clock } fails { Refused } {
-    try {
-        provide { sql.sqlite.Open(machine.database(), .{}) } {
-            try { nexus.projects.add(path, here)? } catch { e => fail Refused { reason: e.text() } }
+    let tries: u64 = 0
+    loop {
+        try {
+            provide { sql.sqlite.Open(machine.database(), .{}) } {
+                return try { nexus.projects.add(path, here)? } catch { e => fail Refused { reason: e.text() } }
+            }
+        } catch {
+            Refused { reason } => fail Refused { reason },
+            e => if !nexus.store.wait_for(e, mut tries) { fail Refused { reason: nexus.store.explain(e) } }
         }
-    } catch {
-        Refused { reason } => fail Refused { reason },
-        e => fail Refused { reason: nexus.store.explain(e) },
     }
 }
 
 /// Creates what isn't there yet, whichever of Nexus's processes comes first.
 pub fn ready(machine: nexus.Machine) needs { std.sys.Fs, std.sys.Clock } fails { Refused } {
     try { machine.prepare()? } catch { e => fail Refused { reason: nexus.explain(e) } }
-    try { provide { sql.sqlite.Open(machine.database(), .{}) } { nexus.store.migrate()? } } catch {
-        e => fail Refused { reason: nexus.store.explain(e) },
+    let tries: u64 = 0
+    loop {
+        try {
+            provide { sql.sqlite.Open(machine.database(), .{}) } { nexus.store.migrate()? }
+            return
+        } catch {
+            e => if !nexus.store.wait_for(e, mut tries) { fail Refused { reason: nexus.store.explain(e) } }
+        }
     }
 }
 

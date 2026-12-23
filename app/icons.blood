@@ -27,7 +27,7 @@ priv fn strokes(glyph: Glyph) -> Vec<Vec<(f32, f32)>> {
         .Close => [[(4.5, 4.5), (11.5, 11.5)], [(11.5, 4.5), (4.5, 11.5)]]
         .Right => [[(6.0, 4.0), (10.0, 8.0), (6.0, 12.0)]]
         .Fold => [[(4.0, 6.0), (8.0, 10.0), (12.0, 6.0)]]
-        .More => [[(3.4, 8.0), (4.2, 8.0)], [(7.6, 8.0), (8.4, 8.0)], [(11.8, 8.0), (12.6, 8.0)]]
+        .More => [[(3.0, 8.0), (4.6, 8.0)], [(7.2, 8.0), (8.8, 8.0)], [(11.4, 8.0), (13.0, 8.0)]]
         .Search => [[(11.0, 7.0), (9.85, 9.85), (7.0, 11.0), (4.15, 9.85), (3.0, 7.0), (4.15, 4.15), (7.0, 3.0), (9.85, 4.15), (11.0, 7.0)], [(9.9, 9.9), (13.0, 13.0)]]
     }
 }
@@ -35,7 +35,7 @@ priv fn strokes(glyph: Glyph) -> Vec<Vec<(f32, f32)>> {
 fn icon(mut v: ui.View<Msg>, key: str, glyph: Glyph, size: f32, color: ui.Color) {
     let lines = strokes(glyph)
     let scale = size / 16.0
-    let width: f32 = if glyph is .More { 2.0 } else { 1.2 }
+    let width: f32 = if glyph is .More { 1.6 } else { 1.2 }
     v.canvas(key, ui.Size { w: size, h: size }) { mut c, _t =>
         for line in lines {
             for i in 1..line.len() {

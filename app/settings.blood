@@ -49,7 +49,7 @@ fn App.reuse(mut s: App, id: i64) {
     s.edit_code(|mut c| c.replace(text))
     s.code_changed()
     s.tab = .Tinker
-    s.focus_code = true
+    s.focus = .Some(.Code)
     s.close()
 }
 

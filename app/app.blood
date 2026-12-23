@@ -177,6 +177,9 @@ enum Ask {
 
 struct Notice { id: u64, failed: bool, title: str, text: str, until: u64 }
 
+@derive(Copy, Eq, Show)
+enum Focus { Code, Path }
+
 struct App {
     settings: nexus.store.Settings = nexus.store.Settings {},
     projects: Vec<nexus.store.Project> = [],
@@ -208,8 +211,8 @@ struct App {
     serial: u64 = 0,
     save_settings_at: Option<u64> = .None,
     look_at: Option<u64> = .None,
-    /// Set when the editor should take the keyboard.
-    focus_code: bool = false,
+    /// What should take the keyboard once it shows.
+    focus: Option<Focus> = .None,
     jobs: Vec<Job> = [],
     asks: Vec<Ask> = [],
 }
@@ -247,7 +250,7 @@ fn App.notice(mut s: App, failed: bool, title: str, text: str) {
 fn App.open_project(mut s: App) {
     if s.active() is .Some(p) {
         if !s.tinkers.any(|t| t.project == p.id) { s.tinkers.push(Tinker.new(p)) }
-        s.focus_code = true
+        s.focus = .Some(.Code)
     }
     s.logs = Logs { serial: s.next_serial() }
 }
@@ -429,6 +432,7 @@ fn App.type_path(mut s: App, name: Option<str>) {
     s.saving = bytes
     s.path = match name { .Some(n) => nexus.join(s.home, n), .None => "" }
     s.dialog = match name { .Some(n) => .Some(.SaveFile { name: n.clone() }), .None => .Some(.AddProject) }
+    s.focus = .Some(.Path)
 }
 
 /// Asks where to save a file, and writes it there.

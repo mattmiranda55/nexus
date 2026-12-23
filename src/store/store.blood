@@ -206,6 +206,15 @@ pub fn save_settings(s: Settings) needs { sql.Db, std.sys.Clock } fails { sql.Er
     let _ = sql"UPDATE settings SET theme = $theme, editor = ${s.editor}, php_path = ${s.php_path}, notify_errors = ${s.notify_errors}, notify_mail = ${s.notify_mail}, mail_url = ${s.mail_url}, side_by_side = ${s.side_by_side}, updated_at = $now".exec()?
 }
 
+/// Whether to try again to open the database. Blood's SQLite doesn't wait for another process that
+/// opens it at the same moment, so this does.
+pub fn wait_for(e: sql.Error, mut tries: u64) -> bool needs { std.sys.Clock } {
+    tries += 1
+    if !(e is .Busy) || tries > 100 { return false }
+    std.sys.Clock.sleep(std.time.millis(20))
+    true
+}
+
 /// What went wrong with the database, for a person.
 pub fn explain(e: sql.Error) -> str {
     match e {

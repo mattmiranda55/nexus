@@ -5,19 +5,25 @@ namespace nexus.app
 @derive(Copy, Eq, Show)
 enum Win { Main }
 
-/// The editor, to give it the keyboard.
-fn editor_id() -> ui.Id {
-    let id = ui.Id.root()
-    for name in ["window", "app", "main", "tinker", "editor-pane", "editor"] { id = id.child(name) }
-    id
+/// Where what takes the keyboard is in the window, when it shows.
+fn focus_path(s: App, on: Focus) -> Vec<str> {
+    match on {
+        .Code => if s.place is .Project && s.tab is .Tinker && s.dialog is .None { ["window", "app", "main", "tinker", "editor-pane", "editor"] } else { [] }
+        .Path => if s.dialog is .None { [] } else { ["window", "path-dialog", "center", "middle", "panel", "path"] }
+    }
 }
 
 fn update(mut s: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
+    let settled = msg is .Settle
     s.on(move msg)
-    if s.focus_code && s.place is .Project && s.tab is .Tinker {
-        cmds.focus(editor_id())
-        s.focus_code = false
-    }
+    if !settled { return }
+    let .Some(on) = s.focus else { return }
+    let names = focus_path(s, on)
+    if names.is_empty() { return }
+    let id = ui.Id.root()
+    for name in names { id = id.child(name) }
+    cmds.focus(id)
+    s.focus = .None
 }
 
 /// Runs the window until it's closed, and returns the exit code.
@@ -28,11 +34,28 @@ fn open(m: nexus.Machine) -> u8
     }
 {
     try { nexus.console.ready(m)? } catch { e => return refuse(e.reason) }
-    let start = try {
-        provide { sql.sqlite.Open(m.database(), .{}) } { (nexus.store.settings()?, nexus.store.projects()?) }
-    } catch { e => return refuse(nexus.store.explain(e)) }
-    let app = App.open(start.0, start.1, m.home ?? "", std.sys.Clock.now())
+    let tries: u64 = 0
+    loop {
+        try {
+            // The threads share one connection, as opening a second one can fail...
+            provide { sql.sqlite.Open(m.database(), .{}) } {
+                let app = App.open(nexus.store.settings()?, nexus.store.projects()?, m.home ?? "", std.sys.Clock.now())
+                show(m, move app)
+                return 0
+            }
+        } catch {
+            e => if !nexus.store.wait_for(e, mut tries) { return refuse(nexus.store.explain(e)) }
+        }
+    }
+}
 
+/// Runs the window and its threads until it's closed.
+priv fn show(m: nexus.Machine, move app: App)
+    needs {
+        std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Process
+        std.tasks.Tasks, http.HostLookup, http.Client, sql.Db, ui.WindowHost, ui.desktop.Host
+    }
+{
     let saves = std.sync.Channel.unbounded<Job>()
     let tasks = std.sync.Channel.unbounded<Job>()
     let code = std.sync.Channel.unbounded<Job>()
@@ -72,7 +95,6 @@ fn open(m: nexus.Machine) -> u8
     code.release()
     replies.release()
     let _ = wanted.into_inner()
-    0
 }
 
 priv fn refuse(reason: str) -> u8 needs { std.sys.Stdio } {
@@ -119,6 +141,8 @@ priv fn turn(mut s: App, saves: std.sync.Channel<Job>, tasks: std.sync.Channel<J
 {
     let r = ui.app.Runner.open<Win, Msg>()
     defer r.close()
+    let measured = false
+    let waiting: Vec<str> = []
     while r.next(mut s, |s, mut sh| shell(s, mut sh), |_w, s, mut v| draw(s, mut v), |mut s, move msg, mut cmds| update(mut s, move msg, mut cmds)) {
         let before = (s.notices.len(), s.focused, s.width, s.height)
         s.tick(std.sys.Clock.now())
@@ -134,7 +158,21 @@ priv fn turn(mut s: App, saves: std.sync.Channel<Job>, tasks: std.sync.Channel<J
             changed = true
         }
         if ask(mut s, r.window_handle(.Main)) { changed = true }
-        if s.focus_code { let _ = r.send(mut s, .Main, .Settle, |mut s, move msg, mut cmds| update(mut s, move msg, mut cmds)) }
+        // The editor lays its text out by the width of a letter, which depends on the font...
+        if !measured {
+            let _ = r.with_window(.Main, |mut w| {
+                let wide = w.measure_text("MMMMMMMMMM", CODE_PT, ui.FACE_MONO, "") / 10.0
+                if wide > 1.0 { s.char_w = wide; measured = true }
+            })
+            changed = true
+        }
+        // What has just appeared can take the keyboard only once it's drawn...
+        let target = if s.focus is .Some(on) { focus_path(s, on) } else { [] }
+        if !target.is_empty() {
+            if target == waiting { let _ = r.send(mut s, .Main, .Settle, |mut s, move msg, mut cmds| update(mut s, move msg, mut cmds)) }
+            changed = true
+        }
+        waiting = move target
         let folder = if s.active() is .Some(p) { p.path.clone() } else { "" }
         want(wanted, s.wanted_runs(), s.logs.serial, folder, s.mail.server())
         let busy = !s.jobs.is_empty() || !s.wanted_runs().is_empty()

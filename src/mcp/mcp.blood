@@ -28,13 +28,19 @@ pub fn serve(machine: nexus.Machine) needs { std.sys.Stdio, std.sys.Fs, std.sys.
         }
         let line = read ?? return
         if line.trim().is_empty() { continue }
-        let answered = try {
-            provide { sql.sqlite.Open(machine.database(), .{}) } { answer(machine, line) }
+        if reply_to(machine, line) is .Some(reply) { std.sys.Stdio.write_out("$reply\n")? }
+    }
+}
+
+priv fn reply_to(machine: nexus.Machine, line: str) -> Option<str> needs { std.sys.Fs, std.sys.Clock, http.Client } {
+    let tries: u64 = 0
+    loop {
+        try {
+            provide { sql.sqlite.Open(machine.database(), .{}) } { return answer(machine, line) }
         } catch {
             // Requests without an id are never answered...
-            e => broken(line, nexus.store.explain(e)),
+            e => if !nexus.store.wait_for(e, mut tries) { return broken(line, nexus.store.explain(e)) }
         }
-        if answered is .Some(reply) { std.sys.Stdio.write_out("$reply\n")? }
     }
 }
 

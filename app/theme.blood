@@ -180,7 +180,7 @@ fn badge(mut v: ui.View<Msg>, key: str, text: str, color: ui.Color) {
 
 fn input(mut v: ui.View<Msg>, k: Look, key: str, label: str, value: str, w: ui.Sizing, send: |move str| -> Msg) {
     let style = v.style(ui.Style {
-        font: ui.Font.sized(12.5, ui.FACE_REGULAR), color: .Some(k.text), bg: .Some(k.bg)
+        font: ui.Font.sized(12.5, ui.FACE_REGULAR), color: .Some(if value.is_empty() { k.faint } else { k.text }), caret_ink: .Some(k.text), bg: .Some(k.bg)
         border_w: 1.0, border: .Some(k.border), radius: 6.0
         pad: ui.Insets { left: 9.0, top: 4.0, right: 9.0, bottom: 4.0 }
     })
@@ -220,7 +220,7 @@ priv fn blank_words(mut v: ui.View<Msg>, k: Look, glyph: Glyph, title: str, hint
     v.row("glyph", ui.Box { justify: .Center }) { mut v => icon(mut v, "icon", glyph, 20.0, k.faint) }
     let heading = v.style(ui.Style { font: ui.Font.aligned(14.0, ui.FACE_MEDIUM, .Center), color: .Some(k.text) })
     v.text_box("title", title, .Fill, .Hug, heading)
-    let small = v.style(ui.Style { font: ui.Font.aligned(12.5, ui.FACE_REGULAR, .Center), color: .Some(k.muted) })
+    let small = v.style(ui.Style { font: ui.Font.aligned(12.5, ui.FACE_REGULAR, .Center), text_align: .Some(.Center), color: .Some(k.muted) })
     v.row("hint-row", ui.Box { justify: .Center }) { mut v =>
         v.col("hint-box", ui.Box { w: .Fill, max_w: 400.0 }) { mut v => v.text_box("hint", hint, .Fill, .Hug, small) }
     }
