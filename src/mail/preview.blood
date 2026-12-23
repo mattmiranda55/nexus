@@ -1,0 +1,412 @@
+/// Shows HTML mail without a browser engine.
+///
+/// The window shows the message's structure as Markdown. For the real layout, the message opens in
+/// the user's browser as a page that can't run scripts.
+namespace nexus.mail
+
+/// How much of a message's HTML is read. Real mail is far smaller.
+priv const MAX_HTML: u64 = 2097152
+priv const MAX_OPEN: u64 = 200
+
+/// Only a head element's own text and the page's scripts and styles are never shown.
+priv fn hidden(tag: str) -> bool { tag == "head" || tag == "script" || tag == "style" || tag == "title" || tag == "svg" || tag == "noscript" || tag == "template" }
+
+priv fn is_block(tag: str) -> bool {
+    let blocks: Vec<str> = [
+        "address", "article", "aside", "blockquote", "body", "center", "dd", "div", "dl", "dt", "figure", "footer", "form",
+        "h1", "h2", "h3", "h4", "h5", "h6", "header", "html", "li", "main", "nav", "ol", "p", "pre", "section", "table",
+        "tbody", "td", "tfoot", "th", "thead", "tr", "ul",
+    ]
+    blocks.contains(tag)
+}
+
+priv fn is_void(tag: str) -> bool {
+    let voids: Vec<str> = ["area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "source", "track", "wbr"]
+    voids.contains(tag)
+}
+
+/// An element that's still open, with the Markdown of what's in it so far.
+struct Open {
+    tag: str,
+    text: str = "",
+    href: str = "",
+    /// How many items an `ol` has had.
+    items: u64 = 0,
+}
+
+/// The readable parts of a message's HTML.
+pub fn markdown(html: str) -> str {
+    let source = nexus.cut(html, 0, MAX_HTML)
+    let open: Vec<Open> = [Open { tag: "" }]
+    let at: u64 = 0
+    while at < source.len() {
+        if source.byte(at) != '<' {
+            let end = source.find_from("<", at) ?? source.len()
+            add_text(mut open, entities(nexus.cut(source, at, end)))
+            at = end
+            continue
+        }
+        if source.matches_at(at, "<!--") {
+            let end = source.find_from("-->", at + 4) ?? source.len()
+            at = if end < source.len() { end + 3 } else { end }
+            continue
+        }
+        if source.matches_at(at, "<!") || source.matches_at(at, "<?") {
+            let end = source.find_from(">", at) ?? source.len()
+            at = if end < source.len() { end + 1 } else { end }
+            continue
+        }
+        let tag = Tag.at(source, at)
+        if tag.name.is_empty() {
+            // A bare `<` is text...
+            add_text(mut open, "<")
+            at += 1
+            continue
+        }
+        at = tag.end
+        if hidden(tag.name) && !tag.closing && !tag.alone {
+            at = after_closing(source, at, tag.name)
+        } else if tag.closing {
+            close_to(mut open, tag.name)
+        } else {
+            enter(mut open, tag)
+        }
+    }
+    while open.len() > 1 { close_last(mut open) }
+    tidy(open[0].text)
+}
+
+priv fn enter(mut open: Vec<Open>, tag: Tag) {
+    let last = open.len() - 1
+    match tag.name {
+        "br" => open[last].text.push("\\\n")
+        "hr" => open[last].text.push("\n\n---\n\n")
+        // The window doesn't fetch images: opening a message would tell its sender...
+        "img" => add_text(mut open, tag.attribute("alt").trim())
+        _ => {
+            if is_void(tag.name) || tag.alone || open.len() >= MAX_OPEN { return }
+            // What HTML closes by itself...
+            if tag.name == "li" || tag.name == "p" || tag.name == "tr" || tag.name == "td" || tag.name == "th" {
+                if open[last].tag == tag.name { close_last(mut open) }
+            }
+            let href = if tag.name == "a" { tag.attribute("href") } else { "" }
+            open.push(Open { tag: tag.name.clone(), href })
+        }
+    }
+}
+
+/// Closes elements until the one `tag` names, when there is one.
+priv fn close_to(mut open: Vec<Open>, tag: str) {
+    let at = open.len()
+    while at > 1 {
+        at -= 1
+        if open[at].tag == tag {
+            while open.len() > at { close_last(mut open) }
+            return
+        }
+    }
+}
+
+priv fn close_last(mut open: Vec<Open>) {
+    let .Some(done) = open.try_pop() else { return }
+    let last = open.len() - 1
+    let inner = done.text.trim()
+    let heading: u64 = match done.tag { "h1" => 1, "h2" => 2, "h3" => 3, "h4" => 4, "h5" => 5, "h6" => 6, _ => 0 }
+    if heading > 0 {
+        if !inner.is_empty() { open[last].text.push("\n\n${"#".repeat(heading)} ${one_line(inner)}\n\n") }
+        return
+    }
+    match done.tag {
+        "a" => {
+            let label = one_line(inner)
+            let spaced = spaces(done.text)
+            if label.is_empty() || !opens(done.href) {
+                open[last].text.push(done.text)
+            } else {
+                open[last].text.push("${spaced.0}[$label](${destination(done.href)})${spaced.1}")
+            }
+        }
+        "b" | "strong" => wrap(mut open[last].text, done.text, "**")
+        "i" | "em" => wrap(mut open[last].text, done.text, "*")
+        "code" => if open[last].tag == "pre" { open[last].text.push(done.text) } else { wrap(mut open[last].text, done.text, "`") }
+        "pre" => if !inner.is_empty() { open[last].text.push("\n\n```\n${done.text.trim_bytes(|b| b == 10 || b == 13)}\n```\n\n") }
+        "blockquote" => if !inner.is_empty() { open[last].text.push("\n\n${prefixed(tidy(inner), "> ", "> ")}\n\n") }
+        "li" => {
+            open[last].items += 1
+            let mark = if open[last].tag == "ol" { "${open[last].items}. " } else { "- " }
+            if !open[last].text.ends_with("\n") { open[last].text.push("\n") }
+            if !inner.is_empty() { open[last].text.push("${prefixed(tidy(inner), mark, " ".repeat(mark.len()))}\n") }
+        }
+        "ul" | "ol" => open[last].text.push("\n\n${done.text.trim_bytes(|b| b == 10)}\n\n")
+        // Mail lays out its pages with tables, which as Markdown tables would be unreadable...
+        _ => if is_block(done.tag) { open[last].text.push("\n\n$inner\n\n") } else { open[last].text.push(done.text) },
+    }
+}
+
+/// Puts `mark` around the text but not around the spaces at its ends, where it wouldn't count.
+priv fn wrap(mut out: str, text: str, mark: str) {
+    let inner = text.trim()
+    if inner.is_empty() || inner.contains("\n\n") {
+        out.push(text)
+        return
+    }
+    let around = spaces(text)
+    out.push("${around.0}$mark$inner$mark${around.1}")
+}
+
+priv fn spaces(text: str) -> (str, str) {
+    let first = text.starts_with(" ") || text.starts_with("\n")
+    let last = text.ends_with(" ") || text.ends_with("\n")
+    (if first { " " } else { "" }, if last { " " } else { "" })
+}
+
+priv fn one_line(text: str) -> str {
+    let words: Vec<str> = []
+    for word in text.replace("\\\n", " ").replace("\n", " ").split(" ") { if !word.is_empty() { words.push(word.clone()) } }
+    std.text.join(words, " ")
+}
+
+/// Only links to the web and to an address open, from mail as from anywhere else.
+pub fn opens(url: str) -> bool {
+    let start = url.trim().lower()
+    start.starts_with("http://") || start.starts_with("https://") || start.starts_with("mailto:")
+}
+
+priv fn destination(href: str) -> str {
+    href.trim().replace(" ", "%20").replace("\n", "").replace("(", "%28").replace(")", "%29")
+}
+
+priv fn prefixed(text: str, first: str, rest: str) -> str {
+    let out = ""
+    for line in text.lines() {
+        if out.is_empty() { out.push("$first$line") } else { out.push("\n${"$rest$line".trim_end()}") }
+    }
+    out
+}
+
+/// Adds text the way HTML shows it: spaces and line breaks count as one space.
+priv fn add_text(mut open: Vec<Open>, text: str) {
+    let last = open.len() - 1
+    let verbatim = false
+    for element in open { if element.tag == "pre" { verbatim = true } }
+    if verbatim {
+        open[last].text.push(text)
+        return
+    }
+    let spaced = after_space(open)
+    let out = ""
+    let at: u64 = 0
+    while at < text.len() {
+        let b = text.byte(at)
+        if b == 32 || (b >= 9 && b <= 13) {
+            if !spaced { out.push(" ") }
+            spaced = true
+            at += 1
+            continue
+        }
+        // What Markdown would take for its own...
+        if b == '\\' || b == '*' || b == '_' || b == '`' || b == '[' || b == ']' || b == '<' { out.push("\\") }
+        if spaced && (b == '#' || b == '>' || ((b == '-' || b == '+') && text.matches_at(at + 1, " "))) { out.push("\\") }
+        spaced = false
+        let next = at + std.text.scalar_len(b)
+        out.push(nexus.cut(text, at, next))
+        at = next
+    }
+    open[last].text.push(out)
+}
+
+/// Whether a space would be the first thing on its line, or the second in a row.
+priv fn after_space(open: Vec<Open>) -> bool {
+    let at = open.len()
+    while at > 0 {
+        at -= 1
+        let before: view str = open[at].text
+        if !before.is_empty() { return before.ends_with(" ") || before.ends_with("\n") }
+        if is_block(open[at].tag) { return true }
+    }
+    true
+}
+
+/// Layout cells leave runs of blank lines, and preheaders are padded with invisible characters.
+priv fn tidy(text: str) -> str {
+    let lines: Vec<str> = []
+    for raw in text.lines() {
+        let line = raw.trim_end()
+        if is_blank(line) || line == "\\" {
+            if lines.is_empty() || lines[lines.len() - 1].is_empty() { continue }
+            let last = lines.len() - 1
+            lines[last] = without_break(lines[last])
+            lines.push("")
+        } else {
+            lines.push(line)
+        }
+    }
+    without_break(std.text.join(lines, "\n").trim())
+}
+
+/// A line break that nothing follows would show as a backslash.
+priv fn without_break(line: str) -> str {
+    let kept = line.len()
+    while kept > 0 && line.byte(kept - 1) == '\\' { kept -= 1 }
+    if (line.len() - kept) % 2 == 1 { nexus.cut(line, 0, line.len() - 1).trim_end() } else { line.clone() }
+}
+
+priv fn is_blank(line: str) -> bool {
+    for c in line.chars() {
+        let invisible = c == 32 || c == 9 || c == 0xA0 || (c >= 0x2000 && c <= 0x200F) || c == 0x34F || c == 0xAD || c == 0xFEFF || c == 0x2007
+        if !invisible { return false }
+    }
+    true
+}
+
+// Tags
+
+struct Tag {
+    name: str = "",
+    closing: bool = false,
+    /// `<p/>`
+    alone: bool = false,
+    attributes: Vec<(str, str)> = [],
+    end: u64 = 0,
+}
+
+fn Tag.attribute(t: Tag, name: str) -> str {
+    for pair in t.attributes { if pair.0 == name { return pair.1.clone() } }
+    ""
+}
+
+/// The tag at `from`, without a name when there is none.
+fn Tag.at(source: str, from: u64) -> Tag {
+    let at = from + 1
+    let closing = source.matches_at(at, "/")
+    if closing { at += 1 }
+    let start = at
+    while at < source.len() && (nexus.is_word(source.byte(at)) || source.byte(at) == ':' || source.byte(at) == '-') { at += 1 }
+    if at == start || !nexus.is_letter(source.byte(start)) { return Tag {} }
+    let tag = Tag { name: nexus.cut(source, start, at).lower(), closing }
+    while at < source.len() && source.byte(at) != '>' {
+        let b = source.byte(at)
+        if b == '/' {
+            tag.alone = source.matches_at(at + 1, ">")
+            at += 1
+        } else if b <= 32 || b == '=' || b == '"' || b == '\'' {
+            at += 1
+        } else {
+            let name_start = at
+            while at < source.len() && !ends_name(source.byte(at)) { at += 1 }
+            let name = nexus.cut(source, name_start, at).lower()
+            while at < source.len() && source.byte(at) <= 32 { at += 1 }
+            let value = ""
+            if source.matches_at(at, "=") {
+                at += 1
+                while at < source.len() && source.byte(at) <= 32 { at += 1 }
+                if at < source.len() {
+                    let quote = source.byte(at)
+                    if quote == '"' || quote == '\'' {
+                        let end = source.find_from(if quote == '"' { "\"" } else { "'" }, at + 1) ?? source.len()
+                        value = entities(nexus.cut(source, at + 1, end))
+                        at = if end < source.len() { end + 1 } else { end }
+                    } else {
+                        let value_start = at
+                        while at < source.len() && source.byte(at) > 32 && source.byte(at) != '>' { at += 1 }
+                        value = entities(nexus.cut(source, value_start, at))
+                    }
+                }
+            }
+            tag.attributes.push((name, value))
+        }
+    }
+    tag.end = if at < source.len() { at + 1 } else { at }
+    tag
+}
+
+priv fn ends_name(b: u8) -> bool { b <= 32 || b == '=' || b == '>' || b == '/' }
+
+/// Where the page goes on after `</name>`.
+priv fn after_closing(source: str, from: u64, name: str) -> u64 {
+    let at = from
+    loop {
+        at = source.find_from("</", at) ?? return source.len()
+        if nexus.cut(source, at + 2, at + 2 + name.len()).eq_ignore_ascii_case(name) {
+            let end = source.find_from(">", at) ?? return source.len()
+            return end + 1
+        }
+        at += 2
+    }
+}
+
+// Entities
+
+priv fn entities(text: str) -> str {
+    if !text.contains("&") { return text.clone() }
+    let out = ""
+    let at: u64 = 0
+    while at < text.len() {
+        let next = text.find_from("&", at) ?? text.len()
+        out.push(nexus.cut(text, at, next))
+        if next == text.len() { break }
+        let end = text.find_from(";", next) ?? text.len()
+        let found = if end < text.len() && end - next <= 10 { character(nexus.cut(text, next + 1, end)) } else { Option<str>.None }
+        if found is .Some(c) {
+            out.push(c)
+            at = end + 1
+        } else {
+            out.push("&")
+            at = next + 1
+        }
+    }
+    out
+}
+
+priv fn character(name: str) -> Option<str> {
+    if name.starts_with("#") {
+        let hex = name.starts_with("#x") || name.starts_with("#X")
+        let digits = nexus.cut(name, if hex { 2 } else { 1 }, name.len())
+        if digits.is_empty() { return .None }
+        let code: u32 = 0
+        let at: u64 = 0
+        while at < digits.len() {
+            let value = std.enc.hex_nibble(digits.byte(at)) ?? return .None
+            if !hex && value > 9 { return .None }
+            code = code * (if hex { 16 } else { 10 }) + value.to_u32()
+            if code > 0x10FFFF { return .None }
+            at += 1
+        }
+        if code == 0 || (code >= 0xD800 && code <= 0xDFFF) { return .None }
+        return .Some(std.text.from_scalar(code))
+    }
+    .Some(match name {
+        "amp" => "&", "lt" => "<", "gt" => ">", "quot" => "\"", "apos" => "'", "nbsp" => "\u{a0}", "copy" => "©", "reg" => "®"
+        "trade" => "™", "hellip" => "…", "mdash" => "—", "ndash" => "–", "lsquo" => "‘", "rsquo" => "’", "ldquo" => "“"
+        "rdquo" => "”", "sbquo" => "‚", "bdquo" => "„", "laquo" => "«", "raquo" => "»", "bull" => "•", "middot" => "·"
+        "euro" => "€", "pound" => "£", "yen" => "¥", "cent" => "¢", "sect" => "§", "deg" => "°", "times" => "×", "divide" => "÷"
+        "plusmn" => "±", "frac12" => "½", "larr" => "←", "rarr" => "→", "uarr" => "↑", "darr" => "↓", "check" => "✓"
+        "zwnj" => "\u{200c}", "zwj" => "\u{200d}", "shy" => "\u{ad}", "ensp" => "\u{2002}", "emsp" => "\u{2003}", "thinsp" => "\u{2009}"
+        "agrave" => "à", "aacute" => "á", "acirc" => "â", "atilde" => "ã", "auml" => "ä", "aring" => "å", "aelig" => "æ"
+        "ccedil" => "ç", "egrave" => "è", "eacute" => "é", "ecirc" => "ê", "euml" => "ë", "igrave" => "ì", "iacute" => "í"
+        "icirc" => "î", "iuml" => "ï", "ntilde" => "ñ", "ograve" => "ò", "oacute" => "ó", "ocirc" => "ô", "otilde" => "õ"
+        "ouml" => "ö", "oslash" => "ø", "ugrave" => "ù", "uacute" => "ú", "ucirc" => "û", "uuml" => "ü", "szlig" => "ß"
+        "Auml" => "Ä", "Ouml" => "Ö", "Uuml" => "Ü", "Eacute" => "É", "Agrave" => "À", "Ccedil" => "Ç"
+        _ => return .None
+    })
+}
+
+// The browser
+
+priv const POLICY: str = "<meta charset=\"utf-8\"><meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; img-src data: https: http:; style-src 'unsafe-inline' https:; font-src https: data:; form-action 'none'; base-uri 'none'\">"
+
+/// The message as a web page that runs nothing, with the images it carries inside it.
+pub fn browser_page(message: Message) -> Option<str> {
+    let html = message.html.clone()?
+    for attachment in message.attachments {
+        if attachment.content_id is .Some(id) && attachment.content_type.starts_with("image/") {
+            let data = std.enc.base64_str(attachment.bytes.view_of(), .Standard)
+            html = html.replace("cid:$id", "data:${attachment.content_type};base64,$data")
+        }
+    }
+    // A policy only counts for what comes after it. One before the doctype would turn on quirks
+    // mode, so the page starts with its own...
+    let page = html.trim_start()
+    let rest = if nexus.cut(page, 0, 9).eq_ignore_ascii_case("<!doctype") { nexus.halves(page, ">").1 } else { page }
+    .Some("<!doctype html>$POLICY$rest")
+}

@@ -1,0 +1,76 @@
+/// Nexus's own Mailpit, for when no other mail server is running.
+///
+/// It isn't bundled. The user downloads it from Settings, then chooses whether Nexus runs it or it
+/// starts at login.
+namespace nexus.mailpit
+
+fn directory(m: nexus.Machine) -> str { nexus.join(m.data, "storage/app/mailpit") }
+
+fn downloaded(m: nexus.Machine) -> str { nexus.join(directory(m), if std.os.windows() { "mailpit.exe" } else { "mailpit" }) }
+
+/// `NEXUS_MAILPIT_PATH`, or the one that was downloaded.
+pub fn installed(m: nexus.Machine) -> Option<str> needs { std.sys.Fs } {
+    let own = m.var("NEXUS_MAILPIT_PATH") ?? ""
+    if !own.is_empty() && nexus.is_file(own) { return .Some(own) }
+    let ours = downloaded(m)
+    if nexus.is_file(ours) { .Some(ours) } else { .None }
+}
+
+/// The command line that runs it on the configured ports.
+fn command(config: nexus.mail.Config, binary: str) -> Vec<str> {
+    [binary.clone(), "--smtp", "${config.host}:${config.smtp_port}", "--listen", "${config.host}:${config.http_port}"]
+}
+
+/// Whether Nexus should run it now: the settings say so, and no other mail server is running,
+/// because the user's own always comes first.
+pub fn wanted(m: nexus.Machine, settings: nexus.store.Settings, found: nexus.mail.Found) -> bool needs { std.sys.Fs } {
+    settings.mailpit_mode is .Nexus && found.active is .None && installed(m) is .Some(_)
+}
+
+/// Runs it until `stop` says so, and returns what it said when it ended by itself.
+pub fn run(config: nexus.mail.Config, stop: || -> bool) -> Option<str> needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let binary = installed(config.machine)?
+    let args = command(config, binary)
+    args.drop_front(1)
+    let program = nexus.process.Process { program: binary, args, dir: config.machine.data.clone(), env: nexus.tools.environment(config.machine, []) }
+    let done = try nexus.process.run(program, stop, |_line| {})
+    match done {
+        .Ok(finished) => .Some("Mailpit exited: ${finished.stderr.trim()}")
+        .Err(e) => if e is .Stopped { .None } else { .Some(e.text()) }
+    }
+}
+
+/// Saves the mode and makes it so. The caller has already stopped the one it was running.
+pub fn set_mode(config: nexus.mail.Config, mode: nexus.store.MailpitMode)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, sql.Db } fails { nexus.mail.Failure }
+{
+    let was = read_mode()?
+    if mode == was { return }
+    if mode is .Login {
+        let binary = installed(config.machine) ?? fail nexus.mail.Failure { reason: "Download Mailpit first." }
+        enable_login(config.machine, command(config, binary))?
+    } else if was is .Login {
+        disable_login(config.machine)?
+    }
+    try { nexus.store.set_mailpit_mode(mode)? } catch { e => fail nexus.mail.Failure { reason: nexus.store.explain(e) } }
+}
+
+priv fn read_mode() -> nexus.store.MailpitMode needs { sql.Db } fails { nexus.mail.Failure } {
+    try { nexus.store.settings()?.mailpit_mode } catch { e => fail nexus.mail.Failure { reason: nexus.store.explain(e) } }
+}
+
+/// Deletes the downloaded Mailpit.
+pub fn remove(config: nexus.mail.Config) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, sql.Db } fails { nexus.mail.Failure } {
+    set_mode(config, .Off)?
+    let folder = directory(config.machine)
+    // Windows can't delete a program that's still shutting down...
+    let attempts: u64 = 0
+    while nexus.is_dir(folder) {
+        let done = try std.sys.Fs.remove_tree(folder)
+        if done is .Err(e) {
+            if attempts >= 20 { fail nexus.mail.Failure { reason: nexus.explain(e) } }
+            attempts += 1
+            std.sys.Clock.sleep(std.time.millis(100))
+        }
+    }
+}

@@ -1,0 +1,136 @@
+namespace nexus.mail
+
+priv const MIME: str = "From: Shop <shop@example.com>\r\nTo: ann@example.com\r\nSubject: Hi\r\n\r\nHello"
+priv const MAILPIT: str = "{\"Version\":\"v1\",\"Database\":\"x\"}"
+
+priv fn config(vars: Vec<(str, str)>) -> Config { Config.of(nexus.Machine.from_vars(vars.clone(), "/tmp")) }
+
+priv fn page(url: str, body: str) -> http.StubRoute { http.StubRoute.text(.Get, .Url { url: url.clone() }, 200, body) }
+
+priv fn path(path: str, body: str) -> http.StubRoute { http.StubRoute.text(.Get, .Exact { path: path.clone() }, 200, body) }
+
+/// Everything else is answered with 404, as a server does.
+priv fn stub(move routes: Vec<http.StubRoute>) -> http.ClientStubConfig {
+    http.ClientStubConfig { routes, default_reply: .Some(.Ok { status: 404 }) }
+}
+
+priv fn both() -> http.ClientStubConfig {
+    stub([
+        page("http://127.0.0.1:5000/api/version", "{\"version\":\"3.9\",\"infoVersion\":\"3.9.1\"}")
+        page("http://127.0.0.1:5000/api/server", "{\"port\":2525,\"isRunning\":true}")
+        page("http://127.0.0.1:8025/api/v1/info", MAILPIT)
+    ])
+}
+
+test "smtp4dev wins and brings its own smtp port" {
+    provide { http.Client.Stub(both()) } {
+        let found = detect(config([]), nexus.store.Settings {})
+        assert found.all.map(|server| server.kind) == [Kind.Smtp4dev, Kind.Mailpit]
+        assert found.active is .Some(server) && server.smtp_port == 2525
+        assert found.all[1].smtp_port == 1025
+    }
+}
+
+test "a pinned server wins while it runs" {
+    provide { http.Client.Stub(both()) } {
+        let found = detect(config([]), nexus.store.Settings { mail_pin: .Some("mailpit|http://127.0.0.1:8025") })
+        assert found.active is .Some(server) && server.kind is .Mailpit
+        assert !found.pin_missing
+
+        let missing = detect(config([]), nexus.store.Settings { mail_pin: .Some("mailpit|http://127.0.0.1:9") })
+        assert missing.active is .Some(server) && server.kind is .Smtp4dev
+        assert missing.pin_missing
+    }
+}
+
+test "something else on the port is not a mail server" {
+    let airplay = http.ClientStubConfig { default_reply: .Some(.Ok { status: 200, body: std.bytes.of_str("{\"version\":\"AirTunes\"}") }) }
+    provide { http.Client.Stub(move airplay) } { assert detect(config([]), nexus.store.Settings {}) == Found {} }
+    provide { http.Client.Stub(http.ClientStubConfig {}) } { assert detect(config([]), nexus.store.Settings {}) == Found {} }
+}
+
+test "the address in the settings is looked at too" {
+    provide { http.Client.Stub(stub([page("http://mail.test:1/api/v1/info", MAILPIT)])) } {
+        let found = detect(config([]), nexus.store.Settings { mail_url: .Some(" mail.test:1/ ") })
+        assert found.active is .Some(server) && server.url == "http://mail.test:1" && server.smtp_host == "mail.test"
+    }
+}
+
+test "addresses are accepted the way people type them" {
+    assert normalized(" localhost:8025/ ") == "http://localhost:8025"
+    assert normalized("https://mail.test") == "https://mail.test"
+    assert normalized("  ") == ""
+    assert config([("NEXUS_MAILPIT_SMTP_PORT", "11025"), ("NEXUS_MAILPIT_HTTP_PORT", "x")]).smtp_port == 11025
+    assert config([("NEXUS_MAILPIT_SMTP_PORT", "11025"), ("NEXUS_MAILPIT_HTTP_PORT", "x")]).http_port == 8025
+}
+
+test "smtp4dev messages are listed in all of its shapes" {
+    let start = "{\"id\":\"a1\",\"subject\":\"Hi\",\"from\":\"Shop <shop@example.com>\",\"receivedDate\":\"2026-12-22T10:00:00.123\",\"isUnread\":true,\"to\":"
+    let many = "$start[\"ann@example.com\",\"Bo <bo@example.com>\"]}"
+    let one = "$start\"ann@example.com, Bo <bo@example.com>\"}"
+    let server = Server { kind: .Smtp4dev, url: "http://127.0.0.1:5000", smtp_host: "127.0.0.1", smtp_port: 25 }
+    for shape in ["[$many]", "{\"results\":[$many],\"rowCount\":1}", "[$one]"] {
+        provide { std.sys.MemFs, http.Client.Stub(stub([path("/api/mailboxes", "[{\"name\":\"Default\"}]"), path("/api/messages", shape)])) } {
+            let listed = server.messages("/nexus")?
+            assert listed.len() == 1
+            assert listed[0].from.name == "Shop"
+            assert listed[0].to[1].address == "bo@example.com"
+            assert !listed[0].read
+            assert listed[0].date is .Some(_)
+        }
+    }
+}
+
+test "an empty mailpit answers with null" {
+    let server = Server { kind: .Mailpit, url: "http://127.0.0.1:8025", smtp_host: "127.0.0.1", smtp_port: 1025 }
+    provide { std.sys.MemFs, http.Client.Stub(stub([path("/api/v1/messages", "{\"total\":0,\"messages\":null}")])) } {
+        assert server.messages("/nexus")?.is_empty()
+    }
+    provide { std.sys.MemFs, http.Client.Stub(stub([path("/api/v1/messages", "<html>")])) } {
+        assert (try server.messages("/nexus")) is .Err(e) && e.reason.contains("can't read")
+    }
+    provide { std.sys.MemFs, http.Client.Stub(stub([])) } {
+        assert (try server.messages("/nexus")) is .Err(e) && e.reason == "Mailpit answered with status 404."
+    }
+}
+
+test "mailhog headers are decoded and what was opened is remembered" {
+    let list = "{\"total\":1,\"items\":[{\"ID\":\"m1\",\"Created\":\"2026-12-22T10:00:00.5+01:00\",\"From\":{\"Mailbox\":\"shop\",\"Domain\":\"example.com\"},\"To\":[{\"Mailbox\":\"ann\",\"Domain\":\"example.com\"}],\"Content\":{\"Headers\":{\"Subject\":[\"=?utf-8?Q?Caf=C3=A9?=\"]}}}]}"
+    let server = Server { kind: .Mailhog, url: "http://127.0.0.1:8025", smtp_host: "127.0.0.1", smtp_port: 1025 }
+    provide { std.sys.MemFs, http.Client.Stub(stub([path("/api/v1/messages/m1/download", MIME), path("/api/v2/messages", list)])) } {
+        std.sys.Fs.make_dir_all("/nexus/storage/app")?
+        let listed = server.messages("/nexus")?
+        assert listed[0].subject == "Café"
+        assert listed[0].from.address == "shop@example.com"
+        assert listed[0].to[0].address == "ann@example.com"
+        assert !listed[0].read
+
+        assert server.message("m1")?.text == .Some("Hello")
+        // Reading alone doesn't mark it...
+        assert !server.messages("/nexus")?[0].read
+        server.mark_read("m1", "/nexus")?
+        assert server.messages("/nexus")?[0].read
+    }
+}
+
+test "only message changes count" {
+    assert announces_messages("{}\u{1e}{\"type\":1,\"target\":\"messageschanged\",\"arguments\":[]}\u{1e}")
+    assert !announces_messages("{\"type\":1,\"target\":\"serverchanged\"}\u{1e}")
+    assert !announces_messages("{\"type\":6}\u{1e}")
+}
+
+test "a project is connected to the server" {
+    provide { std.sys.MemFs } {
+        let server = Server { kind: .Mailpit, url: "http://127.0.0.1:8025", smtp_host: "127.0.0.1", smtp_port: 1025 }
+        let shop = nexus.store.Project { id: 1, name: "shop", path: "/shop", language: .Php }
+        assert wiring(shop, server) is .NoEnv
+        std.sys.Fs.make_dir_all("/shop")?
+        std.sys.Fs.write("/shop/.env", std.bytes.of_str("APP_KEY=x\nMAIL_MAILER=log\nMAIL_FROM_ADDRESS=\"Shop@Example.com\"\n"))?
+        assert wiring(shop, server) == .Elsewhere { mailer: "log" }
+        assert connect(shop, server)? == ["MAIL_MAILER", "MAIL_HOST", "MAIL_PORT", "MAIL_USERNAME", "MAIL_PASSWORD"]
+        assert wiring(shop, server) is .Connected
+        assert connect(shop, server)?.is_empty()
+        assert sender(shop) == .Some("shop@example.com")
+        assert std.sys.Fs.read_text("/shop/.env")?.starts_with("APP_KEY=x\nMAIL_MAILER=smtp\n")
+    }
+}

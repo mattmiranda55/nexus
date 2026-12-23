@@ -1,0 +1,64 @@
+/// The mail that local apps send, read from whichever mail server is already running.
+///
+/// Mail isn't per project: several apps usually share one server. smtp4dev, Mailpit and MailHog
+/// each have their own API, which `Server` hides.
+namespace nexus.mail
+
+/// How many messages the inbox shows.
+pub const SHOWN: u64 = 200
+
+pub const NO_SERVER: str = "No mail server is running. Nexus looks for smtp4dev, Mailpit and MailHog."
+
+/// Something that couldn't be done, in words for a person.
+@derive(Eq, Show)
+pub struct Failure { pub reason: str }
+
+/// Where mail servers are looked for, and how Nexus's own Mailpit runs.
+pub struct Config {
+    pub machine: nexus.Machine,
+    pub smtp4dev_url: str,
+    pub host: str,
+    pub smtp_port: u64,
+    pub http_port: u64,
+}
+
+pub fn Config.of(machine: nexus.Machine) -> Config {
+    Config {
+        machine: machine.clone()
+        smtp4dev_url: machine.var("NEXUS_SMTP4DEV_URL") ?? "http://127.0.0.1:5000"
+        host: machine.var("NEXUS_MAILPIT_HOST") ?? "127.0.0.1"
+        smtp_port: port(machine, "NEXUS_MAILPIT_SMTP_PORT", 1025)
+        http_port: port(machine, "NEXUS_MAILPIT_HTTP_PORT", 8025)
+    }
+}
+
+priv fn port(machine: nexus.Machine, name: str, usual: u64) -> u64 {
+    let set = digits((machine.var(name) ?? "").trim()) ?? digits_of_port(machine.var(name) ?? "") ?? return usual
+    if set > 0 && set < 65536 { set.to_u64() } else { usual }
+}
+
+/// `digits` stops at the four a year has.
+priv fn digits_of_port(text: str) -> Option<i64> {
+    let whole = text.trim()
+    if whole.len() != 5 { return .None }
+    .Some(digits(nexus.cut(whole, 0, 4))? * 10 + digits(nexus.cut(whole, 4, 5))?)
+}
+
+/// A message in the list.
+@derive(Eq, Show)
+pub struct Summary {
+    pub id: str,
+    pub subject: str = "",
+    pub from: Person = Person {},
+    pub to: Vec<Person> = [],
+    pub date: Option<std.time.Timestamp> = .None,
+    pub read: bool = false,
+}
+
+/// Whether the subject, the sender or a recipient contains `needle`, ignoring case.
+pub fn Summary.matches(s: Summary, needle: str) -> bool {
+    let wanted = needle.trim()
+    if nexus.has(s.subject, wanted) || nexus.has(s.from.name, wanted) || nexus.has(s.from.address, wanted) { return true }
+    for person in s.to { if nexus.has(person.name, wanted) || nexus.has(person.address, wanted) { return true } }
+    false
+}

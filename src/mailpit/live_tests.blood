@@ -1,0 +1,83 @@
+/// Runs a real Mailpit, on other ports than usual. It needs the release that belongs to
+/// `VERSION`, already downloaded, so it's left out with `--skip-tag live` and run with:
+///
+///     NEXUS_TEST_MAILPIT=/path/to/mailpit-linux-amd64.tar.gz blood test src --tag live-mail
+namespace nexus.mailpit
+
+@tag("live", "live-mail")
+test "a real mailpit" {
+    provide { std.sys.Host, sql.sqlite.Memory, std.tasks.PoolTasks, http.DnsLookup, http.ClientFetch(.{ allow_http: true, allow_private_ips: true }) } {
+        nexus.store.migrate()?
+        let folder = std.r#test.TempDir.new()?
+        defer folder.close()?
+        let machine = nexus.Machine.detect()
+        let archive = machine.var("NEXUS_TEST_MAILPIT") ?? ""
+        let vars = machine.vars.clone()
+        vars.push(("NEXUS_MAILPIT_SMTP_PORT", "11025"))
+        vars.push(("NEXUS_MAILPIT_HTTP_PORT", "18025"))
+        vars.push(("NEXUS_SMTP4DEV_URL", "http://127.0.0.1:18026"))
+        let m = nexus.Machine { data: folder.path(), home: .None, vars }
+        m.prepare()?
+        let config = nexus.mail.Config.of(m)
+
+        install(m, std.sys.Fs.read(archive)?.view_of(), own_release(m)?)?
+        assert installed(m) is .Some(_)
+        nexus.store.set_mailpit_mode(.Nexus)?
+        assert wanted(m, nexus.store.settings()?, .{})
+
+        let stopping = std.sync.Atomic.new(false)
+        let changes = std.sync.Atomic.new(0u64)
+        scope {
+            let serving = fork { run(config, || stopping.load(.SeqCst)) }
+            let found = nexus.mail.Found {}
+            for _i in 0..50 {
+                if found.active is .None {
+                    std.sys.Clock.sleep(std.time.millis(100))
+                    found = nexus.mail.detect(config, nexus.store.Settings {})
+                }
+            }
+            let server = found.active ?? nexus.mail.Server { kind: .Smtp4dev, url: "", smtp_host: "", smtp_port: 0 }
+            let watching = fork { nexus.mail.watch(server, || stopping.load(.SeqCst), || { let _ = changes.fetch_add(1, .SeqCst) }) }
+            std.sys.Clock.sleep(std.time.millis(500))
+            let before = changes.load(.SeqCst)
+            let mail = "From: Shop <shop@example.com>\r\nTo: ann@example.com\r\nSubject: Hi\r\n\r\nHello\r\n"
+            let sent = try nexus.process.run_quietly(.{
+                program: "curl", args: ["-sS", "smtp://127.0.0.1:11025", "--mail-from", "shop@example.com", "--mail-rcpt", "ann@example.com", "-T", "-"]
+                dir: folder.path(), env: nexus.tools.environment(m, []), input: mail
+            })
+            std.sys.Clock.sleep(std.time.millis(700))
+            let after = changes.load(.SeqCst)
+            let listed = (try server.messages(m.data)).ok() ?? []
+            let id = if listed.is_empty() { "" } else { listed[0].id.clone() }
+            let message = (try server.message(id)).ok() ?? nexus.mail.Message {}
+            let unread = (try server.messages(m.data)).ok() ?? []
+            let marked = try server.mark_read(id, m.data)
+            let read = (try server.messages(m.data)).ok() ?? []
+            let deleted = try server.delete_all()
+            let left = (try server.messages(m.data)).ok() ?? listed.clone()
+            stopping.store(true, .SeqCst)
+            std.tasks.Task.join_ok(move watching)
+            let ended = std.tasks.Task.join_ok(move serving)
+
+            assert server.kind is .Mailpit
+            assert server.smtp_port == 11025
+            assert before == 1
+            assert sent is .Ok(done) && done.ok
+            assert after > before
+            assert listed.len() == 1
+            assert listed[0].subject == "Hi"
+            assert listed[0].from.name == "Shop"
+            assert message.text is .Some(text) && text.trim() == "Hello"
+            // Reading alone doesn't mark it...
+            assert !unread[0].read
+            assert marked is .Ok(_)
+            assert read[0].read
+            assert deleted is .Ok(_)
+            assert left.is_empty()
+            assert ended is .None
+        }
+        remove(config)?
+        assert installed(m) is .None
+        assert nexus.mail.detect(config, nexus.store.Settings {}).active is .None
+    }
+}

@@ -1,0 +1,118 @@
+/// Starts Mailpit when the user logs in, without admin rights: a LaunchAgent on macOS, a systemd
+/// user unit on Linux and a value under the user's `Run` key on Windows.
+namespace nexus.mailpit
+
+priv const LABEL: str = "com.nexus.mailpit"
+priv const UNIT: str = "nexus-mailpit.service"
+priv const RUN_KEY: str = "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run"
+priv const RUN_VALUE: str = "NexusMailpit"
+
+fn enable_login(m: nexus.Machine, command: Vec<str>) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { nexus.mail.Failure } {
+    if std.os.windows() {
+        if !system(m, "reg.exe", ["add", RUN_KEY, "/v", RUN_VALUE, "/t", "REG_SZ", "/d", command_line(command), "/f"]) {
+            fail nexus.mail.Failure { reason: "Windows refused to add the login item." }
+        }
+        // Login items don't run until the next login, so it's started by hand this time...
+        let args = command.clone()
+        args.drop_front(1)
+        try { nexus.process.start(command[0], args)? } catch { e => fail nexus.mail.Failure { reason: e.text() } }
+    } else if std.os.macos() {
+        let path = agent_path(m)?
+        put(path, plist(command))?
+        let domain = "gui/${user_id(m)}"
+        // Loading one that's already loaded fails...
+        let _ = system(m, "launchctl", ["bootout", "$domain/$LABEL"])
+        if !system(m, "launchctl", ["bootstrap", domain, path.clone()]) {
+            delete(path)?
+            fail nexus.mail.Failure { reason: "macOS refused to add the login item." }
+        }
+    } else {
+        let path = unit_path(m)?
+        put(path, unit(command))?
+        let _ = system(m, "systemctl", ["--user", "daemon-reload"])
+        if !system(m, "systemctl", ["--user", "enable", "--now", UNIT]) {
+            delete(path)?
+            fail nexus.mail.Failure { reason: "systemd refused to add the login item." }
+        }
+    }
+}
+
+fn disable_login(m: nexus.Machine) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { nexus.mail.Failure } {
+    if std.os.windows() {
+        let _ = system(m, "reg.exe", ["delete", RUN_KEY, "/v", RUN_VALUE, "/f"])
+        // Only ours: the user may run a Mailpit of their own...
+        let script = "Get-Process mailpit -ErrorAction SilentlyContinue | Where-Object Path -eq '${downloaded(m).replace("'", "''")}' | Stop-Process -Force"
+        let _ = system(m, "powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", script])
+    } else if std.os.macos() {
+        let _ = system(m, "launchctl", ["bootout", "gui/${user_id(m)}/$LABEL"])
+        delete(agent_path(m)?)?
+    } else {
+        let _ = system(m, "systemctl", ["--user", "disable", "--now", UNIT])
+        delete(unit_path(m)?)?
+        let _ = system(m, "systemctl", ["--user", "daemon-reload"])
+    }
+}
+
+/// Runs a system tool, and returns whether it succeeded.
+fn system(m: nexus.Machine, program: str, args: Vec<str>) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    (try system_output(m, program, args)).ok() is .Some(done) && done.ok
+}
+
+priv fn system_output(m: nexus.Machine, program: str, args: Vec<str>) -> nexus.process.Finished
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { nexus.process.Failure }
+{
+    let found = nexus.tools.find(m, program) ?? program.clone()
+    nexus.process.run_quietly(.{ program: found, args: args.clone(), dir: m.data.clone(), env: nexus.tools.environment(m, []), timeout_ms: 15000 })?
+}
+
+priv fn user_id(m: nexus.Machine) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    if (try system_output(m, "id", ["-u"])).ok() is .Some(done) { done.stdout.trim() } else { "501" }
+}
+
+priv fn home(m: nexus.Machine) -> str fails { nexus.mail.Failure } {
+    m.home.clone() ?? fail nexus.mail.Failure { reason: "Couldn't find your home directory." }
+}
+
+priv fn agent_path(m: nexus.Machine) -> str fails { nexus.mail.Failure } { nexus.join(home(m)?, "Library/LaunchAgents/$LABEL.plist") }
+
+priv fn unit_path(m: nexus.Machine) -> str fails { nexus.mail.Failure } { nexus.join(home(m)?, ".config/systemd/user/$UNIT") }
+
+priv fn put(path: str, contents: str) needs { std.sys.Fs } fails { nexus.mail.Failure } {
+    try {
+        std.sys.Fs.make_dir_all(std.path.parent_in(std.path.host_flavor(), path) ?? ".")?
+        std.sys.Fs.write(path, std.bytes.of_str(contents))?
+    } catch { e => fail nexus.mail.Failure { reason: nexus.explain(e) } }
+}
+
+priv fn delete(path: str) needs { std.sys.Fs } fails { nexus.mail.Failure } {
+    if !nexus.is_file(path) { return }
+    try { std.sys.Fs.remove(path)? } catch { e => fail nexus.mail.Failure { reason: nexus.explain(e) } }
+}
+
+fn plist(command: Vec<str>) -> str {
+    let arguments = ""
+    for argument in command {
+        arguments.push("        <string>${argument.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")}</string>\n")
+    }
+    let head = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n"
+    "$head<plist version=\"1.0\">\n<dict>\n    <key>Label</key>\n    <string>$LABEL</string>\n    <key>ProgramArguments</key>\n    <array>\n$arguments    </array>\n    <key>RunAtLoad</key>\n    <true/>\n</dict>\n</plist>\n"
+}
+
+fn unit(command: Vec<str>) -> str {
+    // It splits the command like a shell, and expands % and $ itself...
+    let quoted: Vec<str> = []
+    for argument in command {
+        quoted.push("\"${argument.replace("\\", "\\\\").replace("\"", "\\\"").replace("%", "%%").replace("$$", "$$$$")}\"")
+    }
+    "[Unit]\nDescription=Mailpit (started by Nexus)\n\n[Service]\nExecStart=${std.text.join(quoted, " ")}\nRestart=on-failure\n\n[Install]\nWantedBy=default.target\n"
+}
+
+/// Mailpit is a console program. conhost hosts it without opening a window at every login.
+fn command_line(command: Vec<str>) -> str {
+    let words: Vec<str> = ["conhost.exe", "--headless"]
+    for argument in command {
+        let bare = !argument.contains(" ") && !argument.contains("\t") && !argument.contains("\"")
+        words.push(if bare { argument.clone() } else { "\"${argument.replace("\"", "\\\"")}\"" })
+    }
+    std.text.join(words, " ")
+}

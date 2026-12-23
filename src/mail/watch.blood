@@ -1,0 +1,87 @@
+namespace nexus.mail
+
+priv const SECOND: u64 = 1000000000
+/// A queued job may send ten messages at once, which should refresh the inbox once.
+priv const QUIET: u64 = 250000000
+priv const LONGEST_WAIT: u64 = 30 * SECOND
+/// smtp4dev drops a client that's silent for about 30 seconds.
+priv const PING: u64 = 15 * SECOND
+/// How long to listen before asking whether to stop.
+priv const BEAT: u64 = 100000000
+/// SignalR ends each JSON message with this.
+priv const SEPARATOR: str = "\u{1e}"
+
+/// Calls `changed` when the inbox may have changed, until `stop` says so.
+///
+/// It's also called after every connection, because mail may have arrived in between.
+pub fn watch(server: Server, stop: || -> bool, changed: || -> ())
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+{
+    let wait = SECOND
+    while !stop() {
+        let connected = std.sys.Clock.now()
+        // Whatever ended it, the answer is to connect again...
+        let _ = try listen(server, stop, changed)
+        // One that lasted was a good one, so start over...
+        if std.sys.Clock.now() - connected > LONGEST_WAIT { wait = SECOND }
+        let until = std.sys.Clock.now() + wait
+        while !stop() && std.sys.Clock.now() < until { std.sys.Clock.sleep(std.time.millis(100)) }
+        wait = if wait * 2 < LONGEST_WAIT { wait * 2 } else { LONGEST_WAIT }
+    }
+}
+
+priv fn listen(server: Server, stop: || -> bool, changed: || -> ())
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { http.WsConnError }
+{
+    let config = http.WsDialConfig { allow_insecure: true, allow_private_ips: true, connect_timeout_ms: 5000 }
+    let socket = http.WsConn.connect(server.events_url(), [], .None, config)?
+    let ended = try converse(mut socket, server.kind is .Smtp4dev, stop, changed)
+    socket.abort()
+    if ended is .Err(e) { fail move e }
+}
+
+priv fn converse(mut socket: http.WsConn, signalr: bool, stop: || -> bool, changed: || -> ())
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { http.WsConnError }
+{
+    if signalr { socket.send_text("{\"protocol\":\"json\",\"version\":1}$SEPARATOR", std.sys.Clock.now() + SECOND)? }
+    changed()
+    let report_at: Option<u64> = .None
+    let ping_at = std.sys.Clock.now() + PING
+    while !stop() {
+        let now = std.sys.Clock.now()
+        if report_at is .Some(at) && now >= at {
+            report_at = .None
+            changed()
+        }
+        if signalr && now >= ping_at {
+            socket.send_text("{\"type\":6}$SEPARATOR", now + SECOND)?
+            ping_at = now + PING
+        }
+        let next = try socket.next_event(now + BEAT)
+        match next {
+            .Ok(got) => {
+                let .Some(event) = got else { return }
+                if event is .Closed(_) { return }
+                if event is .Message(message) && message is .Text(text) {
+                    if !signalr || announces_messages(text) { report_at = .Some(std.sys.Clock.now() + QUIET) }
+                }
+            }
+            .Err(e) => { if !timed_out(e) { return } }
+        }
+    }
+}
+
+/// Nothing came for a while, which is fine.
+priv fn timed_out(e: http.WsConnError) -> bool { if e is .Transport(cause) { cause is .Timeout {} } else { false } }
+
+fn announces_messages(text: str) -> bool {
+    for frame in text.split(SEPARATOR) {
+        let bytes = std.bytes.of_str(frame)
+        let root = std.json.Cursor.new(bytes.view_of())
+        let kind = (try root.u64_or("type", 0)).ok() ?? 0
+        let target = (try root.str_or("target", "")).ok() ?? ""
+        if kind == 1 && target.eq_ignore_ascii_case("messagesChanged") { return true }
+    }
+    false
+}

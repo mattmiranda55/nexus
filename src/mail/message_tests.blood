@@ -1,0 +1,79 @@
+namespace nexus.mail
+
+priv fn read(source: str) -> Message { parse(std.bytes.of_str(source).view_of()) }
+
+test "a message with both bodies and an attachment" {
+    let message = read("From: =?utf-8?Q?Caf=C3=A9?= <shop@example.com>\r\nTo: Ann <ann@example.com>, bo@example.com\r\nSubject: =?utf-8?B?w4lj?=\r\nDate: Tue, 22 Dec 2026 10:00:00 +0100\r\nContent-Type: multipart/mixed; boundary=m\r\n\r\n--m\r\nContent-Type: multipart/alternative; boundary=a\r\n\r\n--a\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Transfer-Encoding: quoted-printable\r\n\r\nHi =E2=9C=93\r\n--a\r\nContent-Type: text/html\r\n\r\n<p>Hi</p>\r\n--a--\r\n--m\r\nContent-Type: text/csv; name=\"a.csv\"\r\nContent-Disposition: attachment; filename=\"a.csv\"\r\n\r\n1,2\r\n--m--\r\n")
+
+    assert message.subject == "Éc"
+    assert message.from == Person { name: "Café", address: "shop@example.com" }
+    assert message.to == [Person { name: "Ann", address: "ann@example.com" }, Person { address: "bo@example.com" }]
+    assert message.date is .Some(date) && std.time.format_rfc3339(date) == "2026-12-22T09:00:00Z"
+    assert message.text == .Some("Hi ✓")
+    assert message.html == .Some("<p>Hi</p>")
+    assert message.attachments.len() == 1
+    assert message.attachments[0].name == "a.csv"
+    assert message.attachments[0].content_type == "text/csv"
+    assert message.attachments[0].bytes == std.bytes.of_str("1,2")
+}
+
+test "a body that was not sent is not made up" {
+    let html = read("Subject: a\r\nContent-Type: text/html\r\n\r\n<b>x</b>")
+    assert html.text is .None
+    assert html.html == .Some("<b>x</b>")
+
+    let text = read("Subject: a\r\n\r\nplain")
+    assert text.html is .None
+    assert text.text == .Some("plain")
+}
+
+test "address lists split on the right commas" {
+    assert people("\"Doe, Jo\" <jo@example.com>, a@example.com") == [Person { name: "Doe, Jo", address: "jo@example.com" }, Person { address: "a@example.com" }]
+    assert people("Team: a@example.com, B <b@example.com>;") == [Person { address: "a@example.com" }, Person { name: "B", address: "b@example.com" }]
+    assert people("ann@example.com (Ann, the first)") == [Person { name: "Ann, the first", address: "ann@example.com" }]
+    assert people("").is_empty()
+}
+
+test "a character split between two encoded words is put together" {
+    assert decoded_words("=?utf-8?B?w4k=?= =?utf-8?Q?_x?=") == "É x"
+    assert decoded_words("=?utf-8?B?ww==?=\t=?utf-8?B?iQ==?= y") == "É y"
+    assert decoded_words("=?iso-8859-1?Q?=E9?=") == "é"
+    assert decoded_words("not =?an encoded? word") == "not =?an encoded? word"
+}
+
+test "long names come in pieces and in other encodings" {
+    assert Field.of("attachment; filename*=UTF-8''caf%C3%A9.pdf").param("filename") == .Some("café.pdf")
+    assert Field.of("attachment; filename*0=\"a 100%\"; filename*1=\"b.pdf\"").param("filename") == .Some("a 100%b.pdf")
+    assert Field.of("text/html; Charset=\"utf-8\"").param("charset") == .Some("utf-8")
+}
+
+test "base64 bodies and headers over several lines" {
+    let message = read("Subject: one\r\n two\r\nContent-Transfer-Encoding: base64\r\n\r\nSGVs\r\nbG8=\r\n")
+    assert message.subject == "one two"
+    assert message.text == .Some("Hello")
+}
+
+test "a cut or hostile message is still read" {
+    assert read("").subject == ""
+    assert read("Content-Type: multipart/mixed; boundary=a\r\n\r\n--a\r\n\r\nhalf").text == .Some("half")
+    let nested = "Content-Type: multipart/mixed; boundary=a\r\n\r\n"
+    for _i in 0..50 { nested.push("--a\r\nContent-Type: multipart/mixed; boundary=a\r\n\r\n") }
+    assert read(nested).text is .None
+}
+
+test "dates of every kind" {
+    assert mail_date("Tue, 22 Dec 2026 10:00:00 -0130 (PST)") == instant("2026-12-22T11:30:00Z")
+    assert mail_date("2 Jan 26 09:05 GMT") == instant("2026-01-02T09:05:00Z")
+    assert mail_date("Tue, 32 Dec 2026 10:00:00 +0000") is .None
+    assert mail_date("yesterday") is .None
+}
+
+priv fn named(name: str) -> str { Attachment { name: name.clone(), content_type: "", bytes: [] }.file_name() }
+
+test "attachment names lose their folders" {
+    assert named("../../etc/passwd") == "passwd"
+    assert named("C:\\temp\\a.pdf") == "a.pdf"
+    assert named("..") == "attachment"
+    assert named("") == "attachment"
+    assert named("a:b?.txt") == "a_b_.txt"
+}

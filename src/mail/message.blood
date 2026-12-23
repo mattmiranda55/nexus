@@ -1,0 +1,528 @@
+/// A mail message, read from its source.
+///
+/// Everything in it was written by whoever sent it, so nothing here trusts it: nesting is limited,
+/// what can't be decoded is shown as it came, and attachments' names are cleaned before use.
+namespace nexus.mail
+
+priv const MAX_NESTING: u64 = 20
+priv const MAX_PARTS: u64 = 500
+
+@derive(Eq, Show, Hash)
+pub struct Person {
+    pub name: str = "",
+    pub address: str = "",
+}
+
+/// The name, or the address when there's none.
+pub fn Person.short(p: Person) -> str { if p.name.is_empty() { p.address.clone() } else { p.name.clone() } }
+
+/// `Ann <ann@example.com>`
+pub fn Person.text(p: Person) -> str { if p.name.is_empty() { p.address.clone() } else { "${p.name} <${p.address}>" } }
+
+@derive(Eq)
+pub struct Message {
+    pub subject: str = "",
+    pub from: Person = Person {},
+    pub to: Vec<Person> = [],
+    pub cc: Vec<Person> = [],
+    pub date: Option<std.time.Timestamp> = .None,
+    /// The parts it was sent with. Neither is made up from the other.
+    pub html: Option<str> = .None,
+    pub text: Option<str> = .None,
+    pub attachments: Vec<Attachment> = [],
+    pub source: str = "",
+}
+
+@derive(Eq)
+pub struct Attachment {
+    /// As the sender wrote it. Use `file_name` for a file.
+    pub name: str,
+    pub content_type: str,
+    pub bytes: Vec<u8>,
+    /// What the HTML refers to it by, for an image inside the message.
+    pub content_id: Option<str> = .None,
+}
+
+/// A name to save it under: without folders, and one every system accepts.
+pub fn Attachment.file_name(a: Attachment) -> str {
+    let last = ""
+    for part in a.name.replace("\\", "/").split("/") { last = part.trim() }
+    let safe = ""
+    for c in last.chars() {
+        let bad = c < 32 || c == 127 || c == 34 || c == 42 || c == 58 || c == 60 || c == 62 || c == 63 || c == 124
+        // Characters that turn the direction of text around hide a file's real ending...
+        let turns = (c >= 0x200E && c <= 0x200F) || (c >= 0x202A && c <= 0x202E) || (c >= 0x2066 && c <= 0x2069)
+        if bad { safe.push("_") } else if !turns { safe.push_scalar(c) }
+    }
+    let name = safe.trim_bytes(|b| b == 46 || b == 32)
+    if name.is_empty() { "attachment" } else { nexus.cut(name, 0, 200) }
+}
+
+struct Header { name: str, value: str }
+
+struct Parts {
+    html: Vec<str> = [],
+    text: Vec<str> = [],
+    attachments: Vec<Attachment> = [],
+    parts: u64 = 0,
+}
+
+/// Reads a message from its source.
+pub fn parse(source: [u8]) -> Message {
+    let split = head_end(source)
+    let headers = headers_of(source[0..split.0])
+    let found = Parts {}
+    collect(source[split.1..source.len], headers, 0, mut found)
+    let senders = addresses(raw_header(headers, "from"))
+    Message {
+        subject: decoded_words(raw_header(headers, "subject")).trim()
+        from: if senders.is_empty() { Person {} } else { senders[0].clone() }
+        to: addresses(raw_header(headers, "to"))
+        cc: addresses(raw_header(headers, "cc"))
+        date: mail_date(raw_header(headers, "date"))
+        html: joined(found.html)
+        text: joined(found.text)
+        attachments: found.attachments.clone()
+        source: std.text.from_utf8_lossy(source)
+    }
+}
+
+/// The people in an address header.
+pub fn people(header: str) -> Vec<Person> { addresses(header.replace("\r", " ").replace("\n", " ")) }
+
+priv fn joined(texts: Vec<str>) -> Option<str> {
+    let all = std.text.join(texts, "\n")
+    if all.trim().is_empty() { .None } else { .Some(all) }
+}
+
+// Structure
+
+/// Where the header ends, and where the body starts.
+priv fn head_end(source: [u8]) -> (u64, u64) {
+    let at: u64 = 0
+    while at < source.len {
+        let end = line_after(source, at)
+        if content_end(source, at, end) == at { return (at, end) }
+        at = end
+    }
+    (source.len, source.len)
+}
+
+/// Where the line after the one at `at` starts.
+priv fn line_after(source: [u8], at: u64) -> u64 {
+    let end = at
+    while end < source.len && source[end] != 10 { end += 1 }
+    if end < source.len { end + 1 } else { end }
+}
+
+/// Where a line's text ends, before its line ending.
+priv fn content_end(source: [u8], from: u64, end: u64) -> u64 {
+    let at = end
+    if at > from && source[at - 1] == 10 { at -= 1 }
+    if at > from && source[at - 1] == 13 { at -= 1 }
+    at
+}
+
+priv fn headers_of(head: [u8]) -> Vec<Header> {
+    let headers: Vec<Header> = []
+    for line in std.text.from_utf8_lossy(head).lines() {
+        if (line.starts_with(" ") || line.starts_with("\t")) && !headers.is_empty() {
+            let last = headers.len() - 1
+            headers[last].value.push(" ${line.trim()}")
+        } else if line.contains(":") {
+            let sides = nexus.halves(line, ":")
+            headers.push(Header { name: sides.0.trim().lower(), value: sides.1.trim() })
+        }
+    }
+    headers
+}
+
+priv fn raw_header(headers: Vec<Header>, name: str) -> str {
+    for header in headers { if header.name == name { return header.value.clone() } }
+    ""
+}
+
+priv fn collect(body: [u8], headers: Vec<Header>, depth: u64, mut found: Parts) {
+    if found.parts >= MAX_PARTS { return }
+    found.parts += 1
+    let kind = Field.of(raw_header(headers, "content-type"))
+    let content_type = if kind.value.contains("/") { kind.value.lower() } else { "text/plain" }
+    let boundary = kind.param("boundary") ?? ""
+    if content_type.starts_with("multipart/") && !boundary.is_empty() {
+        if depth < MAX_NESTING { each_part(body, boundary, depth, mut found) }
+        return
+    }
+
+    let disposition = Field.of(raw_header(headers, "content-disposition"))
+    let name = decoded_words(disposition.param("filename") ?? kind.param("name") ?? "")
+    let bytes = transfer_decoded(body, raw_header(headers, "content-transfer-encoding"))
+    let shown = !disposition.value.eq_ignore_ascii_case("attachment") && name.is_empty()
+    if shown && content_type == "text/html" {
+        found.html.push(in_charset(bytes.view_of(), kind.param("charset") ?? ""))
+    } else if shown && content_type == "text/plain" {
+        found.text.push(in_charset(bytes.view_of(), kind.param("charset") ?? ""))
+    } else {
+        let id = raw_header(headers, "content-id").trim_bytes(|b| b == '<' || b == '>' || b == ' ')
+        found.attachments.push(Attachment {
+            name: if name.is_empty() { "unnamed" } else { name }
+            content_type
+            bytes
+            content_id: if id.is_empty() { .None } else { .Some(id) }
+        })
+    }
+}
+
+/// Reads the parts between a multipart body's boundaries.
+priv fn each_part(body: [u8], boundary: str, depth: u64, mut found: Parts) {
+    let marker = std.bytes.of_str("--$boundary")
+    let start: Option<u64> = .None
+    let at: u64 = 0
+    while at < body.len {
+        let end = line_after(body, at)
+        let text_end = content_end(body, at, end)
+        if text_end - at >= marker.len() && body[at..at + marker.len()] == marker.view_of() {
+            let tail = std.text.from_utf8_lossy(body[at + marker.len()..text_end]).trim()
+            // A longer boundary may start with this one...
+            if tail.is_empty() || tail == "--" {
+                if start is .Some(from) { part(body[from..trimmed_end(body, from, at)], depth, mut found) }
+                if tail == "--" { return }
+                start = .Some(end)
+            }
+        }
+        at = end
+    }
+    // It was cut short...
+    if start is .Some(from) { part(body[from..body.len], depth, mut found) }
+}
+
+/// The line ending before a boundary belongs to the boundary.
+priv fn trimmed_end(body: [u8], from: u64, at: u64) -> u64 { if at > from { content_end(body, from, at) } else { at } }
+
+priv fn part(source: [u8], depth: u64, mut found: Parts) {
+    let split = head_end(source)
+    collect(source[split.1..source.len], headers_of(source[0..split.0]), depth + 1, mut found)
+}
+
+/// A header with parameters: `text/csv; name="a.csv"`.
+struct Field { value: str, params: Vec<(str, str)> = [] }
+
+fn Field.of(header: str) -> Field {
+    let field = Field { value: "" }
+    let first = true
+    for piece in outside_quotes(header, ';') {
+        if first {
+            field.value = piece.trim()
+            first = false
+        } else if piece.contains("=") {
+            let sides = nexus.halves(piece, "=")
+            field.params.push((sides.0.trim().lower(), unquoted(sides.1)))
+        }
+    }
+    field
+}
+
+/// A parameter, put together when it was sent in pieces: `name*0*=utf-8''a%20; name*1=b`.
+fn Field.param(f: Field, name: str) -> Option<str> {
+    for pair in f.params { if pair.0 == name { return .Some(pair.1.clone()) } }
+    let whole = ""
+    let charset = ""
+    let count: u64 = 0
+    loop {
+        let piece: Option<str> = .None
+        let encoded = false
+        for pair in f.params {
+            if pair.0 == "$name*$count" { piece = .Some(pair.1.clone()) }
+            if pair.0 == "$name*$count*" || (count == 0 && pair.0 == "$name*") {
+                piece = .Some(pair.1.clone())
+                encoded = true
+            }
+        }
+        let text = piece ?? break
+        if encoded && count == 0 {
+            let sides = nexus.halves(text, "'")
+            charset = sides.0
+            text = nexus.halves(sides.1, "'").1
+        }
+        if encoded { whole.push(text) } else { std.enc.push_percent(mut whole, text, .Component) }
+        count += 1
+    }
+    if count == 0 { return .None }
+    let bytes = (try std.enc.percent_decode_bytes(whole)).ok() ?? std.bytes.of_str(whole)
+    .Some(in_charset(bytes.view_of(), charset))
+}
+
+/// The pieces of `text` between `separator`s that aren't quoted.
+priv fn outside_quotes(text: str, separator: u8) -> Vec<str> {
+    let pieces: Vec<str> = []
+    let from: u64 = 0
+    let at: u64 = 0
+    let quoted = false
+    while at < text.len() {
+        let b = text.byte(at)
+        if b == '\\' && quoted { at += 1 } else if b == '"' { quoted = !quoted } else if b == separator && !quoted {
+            pieces.push(nexus.cut(text, from, at))
+            from = at + 1
+        }
+        at += 1
+    }
+    pieces.push(nexus.cut(text, from, text.len()))
+    pieces
+}
+
+priv fn unquoted(text: str) -> str {
+    let inner = text.trim()
+    if !inner.starts_with("\"") { return inner }
+    let out = ""
+    let from: u64 = 1
+    let at: u64 = 1
+    while at < inner.len() && inner.byte(at) != '"' {
+        if inner.byte(at) == '\\' && at + 1 < inner.len() {
+            out.push(nexus.cut(inner, from, at))
+            from = at + 1
+            at += 1
+        }
+        at += 1
+    }
+    out.push(nexus.cut(inner, from, at))
+    out
+}
+
+// Encodings
+
+priv fn transfer_decoded(body: [u8], encoding: str) -> Vec<u8> {
+    if encoding.eq_ignore_ascii_case("base64") { return base64(body) }
+    if encoding.eq_ignore_ascii_case("quoted-printable") { return quoted_printable(body, false) }
+    let copy: Vec<u8> = []
+    copy.push_bytes(body)
+    copy
+}
+
+/// Leaves out what isn't part of the alphabet, as mail has line breaks in it.
+priv fn base64(text: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let held: u32 = 0
+    let bits: u32 = 0
+    for b in text {
+        let value: u32 = if b >= 'A' && b <= 'Z' { (b - 'A').to_u32() } else if b >= 'a' && b <= 'z' { (b - 'a').to_u32() + 26 } else if b >= '0' && b <= '9' { (b - '0').to_u32() + 52 } else if b == '+' || b == '-' { 62 } else if b == '/' || b == '_' { 63 } else if b == '=' { break } else { continue }
+        held = ((held & 0xFFFF) << 6) | value
+        bits += 6
+        if bits >= 8 {
+            bits -= 8
+            out.push(((held >> bits) & 0xFF).to_u8())
+        }
+    }
+    out
+}
+
+/// `in_header` is the variant that encoded words use, where an underscore is a space.
+priv fn quoted_printable(text: [u8], in_header: bool) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let at: u64 = 0
+    while at < text.len {
+        let b = text[at]
+        if b == '=' {
+            let end = line_after(text, at + 1)
+            // At the end of a line, it joins the next one...
+            if !in_header && blank(text[at + 1..content_end(text, at + 1, end)]) {
+                at = end
+                continue
+            }
+            if at + 2 < text.len {
+                let high = std.enc.hex_nibble(text[at + 1])
+                let low = std.enc.hex_nibble(text[at + 2])
+                if high is .Some(h) && low is .Some(l) {
+                    out.push(h * 16 + l)
+                    at += 3
+                    continue
+                }
+            }
+        }
+        out.push(if in_header && b == '_' { 32 } else { b })
+        at += 1
+    }
+    out
+}
+
+priv fn blank(text: [u8]) -> bool {
+    for b in text { if b != 32 && b != 9 { return false } }
+    true
+}
+
+priv fn in_charset(bytes: [u8], charset: str) -> str {
+    let name = charset.lower()
+    if name == "iso-8859-1" || name == "windows-1252" || name == "latin1" || name == "cp1252" || name == "iso-8859-15" {
+        return std.text.from_windows_1252(bytes)
+    }
+    std.text.from_utf8_lossy(bytes)
+}
+
+/// Decodes `=?utf-8?Q?Caf=C3=A9?=`.
+fn decoded_words(text: str) -> str {
+    let out = ""
+    let at: u64 = 0
+    // A character may be split between two words, so they're joined as bytes...
+    let held: Vec<u8> = []
+    let held_charset = ""
+    while at < text.len() {
+        if text.matches_at(at, "=?") && encoded_word(text, at) is .Some(word) {
+            if word.charset != held_charset {
+                out.push(in_charset(held.view_of(), held_charset))
+                held.clear()
+                held_charset = word.charset.clone()
+            }
+            held.push_bytes(word.bytes.view_of())
+            at = word.end
+            // The space between two of them isn't part of the text...
+            let next = at
+            while next < text.len() && (text.byte(next) == 32 || text.byte(next) == 9) { next += 1 }
+            if text.matches_at(next, "=?") && encoded_word(text, next) is .Some(_) { at = next }
+            continue
+        }
+        if !held.is_empty() {
+            out.push(in_charset(held.view_of(), held_charset))
+            held.clear()
+        }
+        let next = at + std.text.scalar_len(text.byte(at))
+        out.push(nexus.cut(text, at, next))
+        at = next
+    }
+    out.push(in_charset(held.view_of(), held_charset))
+    out
+}
+
+struct Word { charset: str, bytes: Vec<u8>, end: u64 }
+
+priv fn encoded_word(text: str, at: u64) -> Option<Word> {
+    let first = text.find_from("?", at + 2) ?? return .None
+    let second = text.find_from("?", first + 1) ?? return .None
+    let end = text.find_from("?=", second + 1) ?? return .None
+    let encoding = nexus.cut(text, first + 1, second).lower()
+    let content = std.bytes.of_str(nexus.cut(text, second + 1, end))
+    let bytes = match encoding {
+        "b" => base64(content.view_of())
+        "q" => quoted_printable(content.view_of(), true)
+        _ => return .None
+    }
+    // It may name a language after an asterisk...
+    let charset = nexus.halves(nexus.cut(text, at + 2, first), "*").0.lower()
+    .Some(Word { charset, bytes, end: end + 2 })
+}
+
+// Addresses
+
+priv fn addresses(header: str) -> Vec<Person> {
+    let people: Vec<Person> = []
+    let from: u64 = 0
+    let at: u64 = 0
+    let quoted = false
+    let angled = false
+    let depth: u64 = 0
+    while at <= header.len() {
+        let b: u8 = if at < header.len() { header.byte(at) } else { ',' }
+        let ended = at == header.len()
+        if !ended && (quoted || depth > 0) && b == '\\' {
+            at += 1
+        } else if !ended && b == '"' && depth == 0 {
+            quoted = !quoted
+        } else if !ended && quoted {
+        } else if b == '(' {
+            depth += 1
+        } else if b == ')' {
+            if depth > 0 { depth -= 1 }
+        } else if !ended && depth > 0 {
+        } else if b == '<' {
+            angled = true
+        } else if b == '>' {
+            angled = false
+        } else if b == ':' && !angled {
+            // The name of a group...
+            from = at + 1
+        } else if ended || ((b == ',' || b == ';') && !angled) {
+            if person(nexus.cut(header, from, at)) is .Some(found) { people.push(found.clone()) }
+            from = at + 1
+        }
+        at += 1
+    }
+    people
+}
+
+priv fn person(text: str) -> Option<Person> {
+    let entry = text.trim()
+    if entry.is_empty() { return .None }
+    let open = entry.rfind("<") ?? entry.len()
+    if open < entry.len() {
+        let close = entry.find_from(">", open) ?? entry.len()
+        return .Some(Person { name: display_name(nexus.cut(entry, 0, open)), address: nexus.cut(entry, open + 1, close).trim() })
+    }
+    // The old way to write a name: `ann@example.com (Ann)`...
+    let sides = nexus.halves(entry, "(")
+    let name = nexus.halves(sides.1, ")").0
+    .Some(Person { name: display_name(name), address: sides.0.trim() })
+}
+
+priv fn display_name(text: str) -> str {
+    let name = unquoted(text)
+    decoded_words(name).trim()
+}
+
+// Dates
+
+priv const MONTHS: str = "janfebmaraprmayjunjulaugsepoctnovdec"
+
+/// `Tue, 22 Dec 2026 10:00:00 +0100`
+fn mail_date(text: str) -> Option<std.time.Timestamp> {
+    let words: Vec<str> = []
+    for word in nexus.halves(text, "(").0.replace(",", " ").split(" ") { if !word.is_empty() { words.push(word.clone()) } }
+    if words.len() > 0 && !nexus.is_digit(words[0].byte(0)) { words.drop_front(1) }
+    if words.len() < 4 || words[1].len() < 3 { return .None }
+    let month_at = MONTHS.find(nexus.cut(words[1], 0, 3).lower()) ?? return .None
+    let year = digits(words[2])?
+    let clock = words[3].split(":")
+    let time: Vec<i64> = []
+    for piece in clock { time.push(digits(piece)?) }
+    if time.len() < 2 { return .None }
+    let zone = if words.len() > 4 { offset(words[4]) } else { 0 }
+    let full_year = if year < 50 { year + 2000 } else if year < 100 { year + 1900 } else { year }
+    let day = digits(words[0])?
+    let month = (month_at / 3 + 1).to_i64()
+    let seconds = if time.len() > 2 { time[2] } else { 0 }
+    // Checked by the parser, which knows how long months are...
+    let sign = if zone < 0 { "-" } else { "+" }
+    let minutes = if zone < 0 { -zone } else { zone }
+    instant("${pad(full_year, 4)}-${pad(month, 2)}-${pad(day, 2)}T${pad(time[0], 2)}:${pad(time[1], 2)}:${pad(seconds, 2)}$sign${pad(minutes / 60, 2)}:${pad(minutes % 60, 2)}")
+}
+
+priv fn pad(n: i64, width: u64) -> str {
+    let text = "$n"
+    while text.len() < width { text = "0$text" }
+    text
+}
+
+priv fn digits(text: str) -> Option<i64> {
+    if text.is_empty() || text.len() > 4 { return .None }
+    let n: i64 = 0
+    let at: u64 = 0
+    while at < text.len() {
+        if !nexus.is_digit(text.byte(at)) { return .None }
+        n = n * 10 + (text.byte(at) - 48).to_i64()
+        at += 1
+    }
+    .Some(n)
+}
+
+/// `+0130` in minutes. Named zones are taken as UTC.
+priv fn offset(zone: str) -> i64 {
+    if zone.len() != 5 { return 0 }
+    let hours = digits(nexus.cut(zone, 1, 3)) ?? return 0
+    let minutes = digits(nexus.cut(zone, 3, 5)) ?? return 0
+    let total = hours * 60 + minutes
+    if zone.starts_with("-") { -total } else { total }
+}
+
+/// A date the way a mail server's API writes it.
+fn instant(text: str) -> Option<std.time.Timestamp> {
+    let exact = (try std.time.parse_rfc3339(text)).ok()
+    if exact is .Some(_) { return exact }
+    // smtp4dev leaves the zone out, and means UTC...
+    (try std.time.parse_rfc3339("${text}Z")).ok()
+}

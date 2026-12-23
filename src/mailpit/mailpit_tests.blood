@@ -1,0 +1,30 @@
+namespace nexus.mailpit
+
+test "every system we build for has a release" {
+    assert release(.MacOs, .Aarch64) is .Some(found) && found.asset == "mailpit-darwin-arm64.tar.gz"
+    assert release(.Windows, .X86_64) is .Some(found) && found.asset == "mailpit-windows-amd64.zip"
+    assert release(.Linux, .X86_64) is .Some(found) && found.asset == "mailpit-linux-amd64.tar.gz"
+}
+
+test "windows quotes only what needs it" {
+    assert command_line(["C:\\Users\\Jo Doe\\mailpit.exe", "--smtp", "127.0.0.1:1025"]) == "conhost.exe --headless \"C:\\Users\\Jo Doe\\mailpit.exe\" --smtp 127.0.0.1:1025"
+}
+
+test "the launch agent escapes xml" {
+    assert plist(["/Users/a&b/mailpit", "--smtp"]).contains("<string>/Users/a&amp;b/mailpit</string>\n        <string>--smtp</string>")
+}
+
+test "the unit quotes every argument" {
+    assert unit(["/home/a b/100%/$$x/mailpit", "--smtp"]).contains("ExecStart=\"/home/a b/100%%/$$$$x/mailpit\" \"--smtp\"\n")
+}
+
+test "a download that isn't the release is thrown away" {
+    provide { std.sys.Host } {
+        let folder = std.r#test.TempDir.new()?
+        defer folder.close()?
+        let m = nexus.Machine.from_vars([("NEXUS_DATA_DIR", folder.path())], "/tmp")
+        let refused = try install(m, [1u8, 2u8], Release { asset: "a.tar.gz", digest: "00" })
+        assert refused is .Err(e) && e.reason.contains("thrown away")
+        assert installed(m) is .None
+    }
+}

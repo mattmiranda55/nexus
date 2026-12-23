@@ -1,0 +1,46 @@
+namespace nexus.mail
+
+/// How a project sends its mail.
+@derive(Eq, Show)
+pub enum Wiring {
+    /// To the server Nexus reads.
+    Connected,
+    /// Somewhere else, such as `log` or `smtp to 127.0.0.1:2525`.
+    Elsewhere { mailer: str },
+    /// Its framework can't send over SMTP until the project adds a mailer that does.
+    NoSmtp,
+    NoEnv,
+}
+
+pub fn wiring(project: nexus.store.Project, server: Server) -> Wiring needs { std.sys.Fs } {
+    let opened = (try nexus.env_file.open(project.path)).ok() ?? .None
+    let .Some(env) = opened else { return .NoEnv }
+    let mailer = env.literal("MAIL_MAILER") ?? "log"
+    let port = env.literal("MAIL_PORT")
+    if mailer == "smtp" {
+        if port == .Some("${server.smtp_port}") { return .Connected }
+        return .Elsewhere { mailer: "smtp to ${env.literal("MAIL_HOST") ?? "127.0.0.1"}:${port ?? "2525"}" }
+    }
+    if project.language is .Php { .Elsewhere { mailer } } else { .NoSmtp }
+}
+
+/// Points the project's `.env` at the server, and returns the keys that changed.
+pub fn connect(project: nexus.store.Project, server: Server) -> Vec<str> needs { std.sys.Fs } fails { Failure } {
+    try {
+        let .Some(env) = nexus.env_file.open(project.path)? else { fail Failure { reason: "The project has no .env file" } }
+        env.set([
+            ("MAIL_MAILER", "smtp"), ("MAIL_HOST", server.smtp_host.clone()), ("MAIL_PORT", "${server.smtp_port}")
+            ("MAIL_USERNAME", "null"), ("MAIL_PASSWORD", "null")
+        ])?
+    } catch {
+        std.sys.IoError { kind, path } => fail Failure { reason: nexus.explain(std.sys.IoError { kind, path }) },
+        Failure { reason } => fail Failure { reason },
+    }
+}
+
+/// The address the project sends from, which tells its mail apart in a shared inbox.
+pub fn sender(project: nexus.store.Project) -> Option<str> needs { std.sys.Fs } {
+    let opened = (try nexus.env_file.open(project.path)).ok() ?? .None
+    let .Some(env) = opened else { return .None }
+    .Some(env.literal("MAIL_FROM_ADDRESS")?.lower())
+}

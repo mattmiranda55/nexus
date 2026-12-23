@@ -1,0 +1,83 @@
+namespace nexus.mail
+
+/// The servers that are running.
+@derive(Eq, Show)
+pub struct Found {
+    /// The one to read.
+    pub active: Option<Server> = .None,
+    pub all: Vec<Server> = [],
+    /// The settings name a server that isn't running.
+    pub pin_missing: bool = false,
+}
+
+/// Looks at the address in the settings and at the ports each server uses by default.
+pub fn detect(config: Config, settings: nexus.store.Settings) -> Found needs { http.Client } {
+    let urls: Vec<str> = [normalized(config.smtp4dev_url), normalized("${config.host}:${config.http_port}"), normalized(settings.mail_url ?? "")]
+    urls.retain(|url| !url.is_empty())
+    urls.sort()
+    urls.dedup()
+    let all: Vec<Server> = []
+    for url in urls { if identify(url, config.smtp_port) is .Some(server) { all.push(server.clone()) } }
+    all.sort_by(|a, b| if a.kind == b.kind { a.url.cmp(b.url) } else { a.kind.cmp(b.kind) })
+
+    let .Some(pin) = settings.mail_pin else { return Found { active: all.get_cloned(0), all } }
+    let pinned = all.find(|server| server.key() == pin)
+    Found { pin_missing: pinned is .None, active: if pinned is .Some(_) { pinned } else { all.get_cloned(0) }, all }
+}
+
+/// An address the way people type it.
+fn normalized(url: str) -> str {
+    let text = url.trim()
+    while text.ends_with("/") { text = nexus.cut(text, 0, text.len() - 1) }
+    if text.is_empty() || text.starts_with("http://") || text.starts_with("https://") { text } else { "http://$text" }
+}
+
+/// Tells the servers apart by endpoints only they have. Something else may be listening: on macOS
+/// port 5000 is AirPlay's.
+priv fn identify(url: str, smtp_port: u64) -> Option<Server> needs { http.Client } {
+    let host = (try http.parse_url(url)).ok()?.host
+    let first = probe(url, "/api/version")
+    // Nothing listens there, so the other questions would each wait in vain...
+    if first is .Silent { return .None }
+    let kind: Kind = if first.has("version", "infoVersion") { .Smtp4dev } else if probe(url, "/api/v1/info").has("Version", "Database") { .Mailpit } else if probe(url, "/api/v2/messages?limit=1").has("items", "total") { .Mailhog } else { return .None }
+    let port = smtp_port
+    if kind is .Smtp4dev {
+        port = 25
+        if probe(url, "/api/server") is .Answer { body } {
+            let told = (try std.json.Cursor.new(body.view_of()).opt_u64("port")).ok() ?? .None
+            if told is .Some(p) && p > 0 && p < 65536 { port = p }
+        }
+    }
+    .Some(Server { kind, url: url.clone(), smtp_host: host, smtp_port: port })
+}
+
+enum Probe {
+    /// Nothing answered.
+    Silent,
+    /// It answered with something else than a page.
+    Refused,
+    Answer { body: Vec<u8> },
+}
+
+fn Probe.has(p: Probe, one: str, other: str) -> bool {
+    let .Answer { body } = p else { return false }
+    let root = std.json.Cursor.new(body.view_of())
+    (try has_fields(root, one, other)).ok() ?? false
+}
+
+priv fn has_fields(root: std.json.Cursor, one: str, other: str) -> bool fails { std.json.Bad } {
+    root.get_field(one)? is .Some(_) && root.get_field(other)? is .Some(_)
+}
+
+priv fn probe(url: str, path: str) -> Probe needs { http.Client } {
+    let limits = http.ClientTimeout { connect_ms: 750, headers_ms: 750, total_ms: 750, idle_ms: 750 }
+    let request = http.ClientRequest.get("$url$path").with_timeout(limits)
+    let got = try http.Client.execute(request)
+    match got {
+        .Ok(reply) => {
+            if !reply.is_ok() { return .Refused }
+            Probe.Answer { body: reply.body.clone() }
+        }
+        .Err(_) => .Silent,
+    }
+}

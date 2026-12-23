@@ -1,0 +1,106 @@
+namespace nexus.mailpit
+
+/// Change the digests below together with this.
+pub const VERSION: str = "1.30.5"
+
+priv const RELEASES: str = "https://github.com/axllent/mailpit/releases/download"
+priv const MAX_ARCHIVE: u64 = 67108864
+
+struct Release { asset: str, digest: str }
+
+/// The release for a system, for every one Blood builds for.
+fn release(os: std.os.Os, arch: std.os.CpuArch) -> Option<Release> {
+    let arm = arch is .Aarch64
+    match os {
+        .MacOs => .Some(if arm {
+            Release { asset: "mailpit-darwin-arm64.tar.gz", digest: "8713a5665dc6ba16e08f2b6b70a6ddd490ade23407d18ee59e5a9fceee47f171" }
+        } else {
+            Release { asset: "mailpit-darwin-amd64.tar.gz", digest: "0e49cd351f1a72297ab4879c57895b15686bea534bf66037e8ad2738868617ed" }
+        })
+        .Linux => .Some(if arm {
+            Release { asset: "mailpit-linux-arm64.tar.gz", digest: "c4c0a587770af1d5fb192e7b580aebfc03115c93da2af308a4b2e227c7d06cd2" }
+        } else {
+            Release { asset: "mailpit-linux-amd64.tar.gz", digest: "b1499b23e6207d2728a0f154fd27370d0f608dd8ae1a63b734d089dc7f7a8d6f" }
+        })
+        .Windows => .Some(if arm {
+            Release { asset: "mailpit-windows-arm64.zip", digest: "19d98b1aac56b9e1ce2c4115b97b4823b8cf1267106e9b18fbd5d2c3f739036c" }
+        } else {
+            Release { asset: "mailpit-windows-amd64.zip", digest: "e9663820476f6ac6bb642ac4d7c4e5c514ff42013137447b5163548d49fd8c88" }
+        })
+        _ => .None
+    }
+}
+
+priv fn own_release(m: nexus.Machine) -> Release fails { nexus.mail.Failure } {
+    let arch = if std.os.windows() {
+        if (m.var("PROCESSOR_ARCHITECTURE") ?? "").eq_ignore_ascii_case("ARM64") { std.os.CpuArch.Aarch64 } else { std.os.CpuArch.X86_64 }
+    } else {
+        std.os.host_arch_raw() ?? std.os.CpuArch.X86_64
+    }
+    release(std.os.target(), arch) ?? fail nexus.mail.Failure { reason: "Mailpit has no release for this system." }
+}
+
+/// Downloads Mailpit into Nexus's data directory, after checking it's the release we know.
+pub fn download(m: nexus.Machine) needs { http.Client, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { nexus.mail.Failure } {
+    let wanted = own_release(m)?
+    let limits = http.ClientTimeout { connect_ms: 20000, headers_ms: 60000, total_ms: 600000, idle_ms: 60000 }
+    let request = http.ClientRequest.get("$RELEASES/v$VERSION/${wanted.asset}").with_timeout(limits).with_max_response_bytes(MAX_ARCHIVE)
+    let reply = try { http.execute_with_redirects(request, http.RedirectConfig {})? } catch {
+        e => fail nexus.mail.Failure { reason: "Couldn't download Mailpit: ${e.describe()}" },
+    }
+    if !reply.is_ok() { fail nexus.mail.Failure { reason: "Couldn't download Mailpit: GitHub answered with status ${reply.status}." } }
+    install(m, reply.bytes(), wanted)?
+}
+
+/// Unpacks a release that was downloaded, when it's the one it should be.
+fn install(m: nexus.Machine, archive: [u8], wanted: Release) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { nexus.mail.Failure } {
+    if std.enc.hex_32(std.crypto.sha256(archive)) != wanted.digest {
+        fail nexus.mail.Failure { reason: "The download doesn't match Mailpit's release, so it was thrown away." }
+    }
+    let files = if wanted.asset.ends_with(".zip") { from_zip(archive) } else { from_tar(archive) }
+    if files.program.is_empty() { fail nexus.mail.Failure { reason: "Mailpit's release has no program in it." } }
+    // Written beside the old one and moved over it, so there's never half a program...
+    let folder = directory(m)
+    let partial = nexus.join(folder, "mailpit.partial")
+    try {
+        std.sys.Fs.make_dir_all(folder)?
+        std.sys.Fs.write(nexus.join(folder, "LICENSE"), files.license)?
+        std.sys.Fs.write(partial, files.program)?
+    } catch { e => fail nexus.mail.Failure { reason: nexus.explain(e) } }
+    if !std.os.windows() && !system(m, "chmod", ["755", partial.clone()]) {
+        fail nexus.mail.Failure { reason: "Couldn't make Mailpit a program." }
+    }
+    try { std.sys.Fs.rename(partial, downloaded(m))? } catch { e => fail nexus.mail.Failure { reason: nexus.explain(e) } }
+}
+
+struct Files { program: Vec<u8> = [], license: Vec<u8> = [] }
+
+priv fn from_zip(archive: [u8]) -> Files {
+    let files = Files {}
+    let opened = (try zip.Archive.from_bytes(archive)).ok() ?? return files
+    files.program = (try opened.bytes("mailpit.exe", .default())).ok() ?? []
+    files.license = (try opened.bytes("LICENSE", .default())).ok() ?? []
+    files
+}
+
+priv fn from_tar(archive: [u8]) -> Files {
+    let files = Files {}
+    let bytes = (try std.compress.gzip.decompress(archive, 134217728)).ok() ?? return files
+    let reader = tar.Reader.new()
+    reader.push(bytes.view_of())
+    reader.finish()
+    let name = ""
+    loop {
+        let step = (try reader.next()).ok() ?? return files
+        match step {
+            .Entry { header } => name = header.path.clone(),
+            .Data { at, len } => {
+                let piece = reader.buffer()[at..at + len]
+                if name == "mailpit" || name == "./mailpit" { files.program.push_bytes(piece) }
+                if name == "LICENSE" || name == "./LICENSE" { files.license.push_bytes(piece) }
+            }
+            .EntryEnd => {}
+            .End | .NeedMore => return files,
+        }
+    }
+}

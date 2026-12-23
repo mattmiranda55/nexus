@@ -1,0 +1,208 @@
+namespace nexus.mail
+
+/// How many opened MailHog messages are remembered.
+priv const REMEMBERED: u64 = 1000
+
+@derive(Copy, Eq, Ord, Show)
+pub enum Kind { Smtp4dev, Mailpit, Mailhog }
+
+pub fn Kind.label(k: Kind) -> str { match k { .Smtp4dev => "smtp4dev", .Mailpit => "Mailpit", .Mailhog => "MailHog" } }
+
+/// A running mail server.
+@derive(Eq, Show)
+pub struct Server {
+    pub kind: Kind,
+    /// Its web interface, without a trailing slash.
+    pub url: str,
+    pub smtp_host: str,
+    pub smtp_port: u64,
+}
+
+/// What identifies it in the settings.
+pub fn Server.key(s: Server) -> str { "${s.kind.label().lower()}|${s.url}" }
+
+/// Where it announces changes, over a WebSocket.
+fn Server.events_url(s: Server) -> str {
+    let path = match s.kind { .Smtp4dev => "/hubs/notifications", .Mailpit => "/api/events", .Mailhog => "/api/v2/websocket" }
+    // http becomes ws, and https wss...
+    "ws${s.url.strip_prefix("http") ?? s.url}$path"
+}
+
+/// The newest messages. `data` is Nexus's own folder, where the MailHog messages that were opened
+/// are remembered.
+pub fn Server.messages(s: Server, data: str) -> Vec<Summary> needs { http.Client, std.sys.Fs } fails { Failure } {
+    let path = match s.kind {
+        .Smtp4dev => "/api/messages?mailboxName=${encoded(s.mailbox())}&folderName=INBOX&sortColumn=receivedDate&sortIsDescending=true&page=1&pageSize=$SHOWN"
+        .Mailpit => "/api/v1/messages?limit=$SHOWN"
+        .Mailhog => "/api/v2/messages?start=0&limit=$SHOWN"
+    }
+    let reply = s.send(http.ClientRequest.get("${s.url}$path"))?
+    let opened = if s.kind is .Mailhog { opened_ids(data) } else { [] }
+    try { listed(s.kind, reply.bytes(), opened)? } catch {
+        std.json.Bad { at, .. } => fail Failure { reason: "${s.kind.label()} answered with something Nexus can't read (at byte $at)." },
+    }
+}
+
+/// One message, parsed from its source. It isn't marked as read.
+pub fn Server.message(s: Server, id: str) -> Message needs { http.Client } fails { Failure } {
+    let name = encoded(id)
+    let path = match s.kind {
+        .Smtp4dev => "/api/messages/$name/raw"
+        .Mailpit => "/api/v1/message/$name/raw"
+        .Mailhog => "/api/v1/messages/$name/download"
+    }
+    // Attachments are part of it...
+    let request = http.ClientRequest.get("${s.url}$path").with_max_response_bytes(67108864)
+    parse(s.send(move request)?.bytes())
+}
+
+pub fn Server.mark_read(s: Server, id: str, data: str) needs { http.Client, std.sys.Fs } fails { Failure } {
+    match s.kind {
+        .Smtp4dev => { let _ = s.send(http.ClientRequest.post("${s.url}/api/messages/${encoded(id)}/markRead"))? }
+        .Mailpit => {
+            let body = "{\"IDs\":[${std.json.encode(id)}],\"Read\":true}"
+            let _ = s.send(http.ClientRequest.put("${s.url}/api/v1/messages").with_json_body(body))?
+        }
+        // MailHog has no such thing, so Nexus remembers what was opened...
+        .Mailhog => {
+            let ids = opened_ids(data)
+            if ids.contains(id) { return }
+            let kept: Vec<str> = [id.clone()]
+            for old in ids { if kept.len() < REMEMBERED { kept.push(old.clone()) } }
+            try { std.sys.Fs.write_atomic(opened_file(data), std.json.encode(kept))? } catch {
+                e => fail Failure { reason: nexus.explain(e) },
+            }
+        }
+    }
+}
+
+pub fn Server.delete_all(s: Server) needs { http.Client } fails { Failure } {
+    let path = if s.kind is .Smtp4dev { "/api/messages/*?mailboxName=${encoded(s.mailbox())}" } else { "/api/v1/messages" }
+    let _ = s.send(http.ClientRequest.delete("${s.url}$path"))?
+}
+
+/// `Default` when there is one, which there usually is, or else the first.
+priv fn Server.mailbox(s: Server) -> str needs { http.Client } {
+    let first = ""
+    let reply = (try s.send(http.ClientRequest.get("${s.url}/api/mailboxes"))).ok() ?? return "Default"
+    let names = (try reply.json<Vec<Mailbox>>()).ok() ?? return "Default"
+    for mailbox in names {
+        if mailbox.name == "Default" { return "Default" }
+        if first.is_empty() { first = mailbox.name.clone() }
+    }
+    if first.is_empty() { "Default" } else { first }
+}
+
+@derive(std.Json)
+priv struct Mailbox { name: str = "" }
+
+priv fn Server.send(s: Server, move request: http.ClientRequest) -> http.ClientResponse needs { http.Client } fails { Failure } {
+    let limits = http.ClientTimeout { connect_ms: 5000, headers_ms: 5000, total_ms: 5000, idle_ms: 5000 }
+    let reply = try { http.Client.execute(request.with_timeout(limits))? } catch {
+        e => fail Failure { reason: "${s.kind.label()} didn't answer: ${e.describe()}" },
+    }
+    if !reply.is_ok() { fail Failure { reason: "${s.kind.label()} answered with status ${reply.status}." } }
+    reply
+}
+
+/// A part of a path or a query.
+fn encoded(text: str) -> str {
+    let out = ""
+    std.enc.push_percent(mut out, text, .Component)
+    out
+}
+
+priv fn opened_file(data: str) -> str { nexus.join(data, "storage/app/mailhog-read.json") }
+
+priv fn opened_ids(data: str) -> Vec<str> needs { std.sys.Fs } {
+    let text = (try std.sys.Fs.read_text(opened_file(data))).ok() ?? return []
+    (try std.json.decode<Vec<str>>(text)).ok() ?? []
+}
+
+// Each server's list
+
+priv fn listed(kind: Kind, body: [u8], opened: Vec<str>) -> Vec<Summary> fails { std.json.Bad } {
+    let root = std.json.Cursor.new(body)
+    let found: Vec<Summary> = []
+    // Older versions of smtp4dev return the list itself...
+    let list: Option<std.json.Cursor> = match kind {
+        .Smtp4dev => if root.kind()? is .Array { .Some(root) } else { root.opt_field("results")? }
+        .Mailpit => root.opt_field("messages")?
+        .Mailhog => root.opt_field("items")?
+    }
+    // Go servers send `null` for an empty list...
+    let .Some(items) = list else { return found }
+    while items.next_elem()? is .Some(item) {
+        found.push(match kind { .Smtp4dev => smtp4dev(item)?, .Mailpit => mailpit(item)?, .Mailhog => mailhog(item, opened)? })
+    }
+    found
+}
+
+priv fn smtp4dev(item: std.json.Cursor) -> Summary fails { std.json.Bad } {
+    let to = ""
+    if item.opt_field("to")? is .Some(recipients) {
+        // Older versions join them into one string...
+        if recipients.kind()? is .Array {
+            let list = recipients
+            while list.next_elem()? is .Some(one) { to.push("${one.as_str()?}, ") }
+        } else {
+            to = recipients.as_str()?
+        }
+    }
+    let senders = people(item.opt_str("from")? ?? "")
+    Summary {
+        id: item.field("id")?.as_str()?
+        subject: item.opt_str("subject")? ?? ""
+        from: if senders.is_empty() { Person {} } else { senders[0].clone() }
+        to: people(to)
+        date: instant(item.opt_str("receivedDate")? ?? "")
+        read: !item.bool_or("isUnread", false)?
+    }
+}
+
+priv fn mailpit(item: std.json.Cursor) -> Summary fails { std.json.Bad } {
+    let to: Vec<Person> = []
+    if item.opt_field("To")? is .Some(list) { while list.next_elem()? is .Some(one) { to.push(mailpit_person(one)?) } }
+    Summary {
+        id: item.field("ID")?.as_str()?
+        subject: item.opt_str("Subject")? ?? ""
+        from: if item.opt_field("From")? is .Some(one) { mailpit_person(one)? } else { Person {} }
+        to
+        date: instant(item.opt_str("Created")? ?? "")
+        read: item.bool_or("Read", false)?
+    }
+}
+
+priv fn mailpit_person(item: std.json.Cursor) -> Person fails { std.json.Bad } {
+    Person { name: item.opt_str("Name")? ?? "", address: item.opt_str("Address")? ?? "" }
+}
+
+priv fn mailhog(item: std.json.Cursor, opened: Vec<str>) -> Summary fails { std.json.Bad } {
+    let id = item.field("ID")?.as_str()?
+    let headers: Option<std.json.Cursor> = if item.opt_field("Content")? is .Some(content) { content.opt_field("Headers")? } else { .None }
+    // It returns headers undecoded...
+    let from = people(mailhog_header(headers, "From")?)
+    let to = people(mailhog_header(headers, "To")?)
+    if from.is_empty() && item.opt_field("From")? is .Some(path) { from.push(mailhog_path(path)?) }
+    if to.is_empty() && item.opt_field("To")? is .Some(list) { while list.next_elem()? is .Some(path) { to.push(mailhog_path(path)?) } }
+    Summary {
+        read: opened.contains(id)
+        id
+        subject: decoded_words(mailhog_header(headers, "Subject")?)
+        from: if from.is_empty() { Person {} } else { from[0].clone() }
+        to
+        date: instant(item.opt_str("Created")? ?? "")
+    }
+}
+
+priv fn mailhog_header(headers: Option<std.json.Cursor>, name: str) -> str fails { std.json.Bad } {
+    let .Some(all) = headers else { return "" }
+    let .Some(values) = all.opt_field(name)? else { return "" }
+    let found: Vec<str> = []
+    while values.next_elem()? is .Some(value) { found.push(value.as_str()?) }
+    std.text.join(found, ", ")
+}
+
+priv fn mailhog_path(path: std.json.Cursor) -> Person fails { std.json.Bad } {
+    Person { address: "${path.opt_str("Mailbox")? ?? ""}@${path.opt_str("Domain")? ?? ""}" }
+}

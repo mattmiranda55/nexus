@@ -1,0 +1,43 @@
+namespace nexus.mail
+
+test "a layout of tables reads as text" {
+    let html = "<html><head><title>x</title><style>p{}</style></head><body><table><tr><td><h1>Reset your password</h1></td></tr><tr><td><p>Click <a href=\"https://example.com/r\">here</a>.</p><img src=\"https://example.com/pixel.gif\"><img alt=\"Logo\" src=\"x\"></td></tr></table></body></html>"
+    assert markdown(html) == "# Reset your password\n\nClick [here](https://example.com/r).\n\nLogo"
+}
+
+test "lists quotes and emphasis" {
+    assert markdown("<ul><li>One<li><b>Two</b> x</ul><ol><li>a</li><li>b<p>c</p></li></ol>") == "- One\n- **Two** x\n\n1. a\n2. b\n\n   c"
+    assert markdown("<blockquote><p>a</p><p>b</p></blockquote>") == "> a\n>\n> b"
+    assert markdown("a <strong> bold </strong>b<em></em>") == "a **bold** b"
+    assert markdown("one<br>two<br><br>three<br>") == "one\\\ntwo\n\nthree"
+    assert markdown("<pre>  a *b*\n  c</pre>") == "```\n  a *b*\n  c\n```"
+}
+
+test "text is not taken for markdown and entities are read" {
+    assert markdown("<p>a_b * [c]\n   d</p>") == "a\\_b \\* \\[c\\] d"
+    assert markdown("<p># 1 &amp; 2 &lt;b&gt; &#8364; &#x20AC; &nope; &euro;</p>") == "\\# 1 & 2 \\<b> € € &nope; €"
+    assert markdown("a < b") == "a \\< b"
+}
+
+test "only links to the web and to an address stay links" {
+    assert markdown("<a href=\"javascript:alert(1)\">x</a> <a href=\"file:///etc/passwd\">y</a> <a href=\"MAILTO:a@b.c\">z</a>") == "x y [z](MAILTO:a@b.c)"
+    assert markdown("<a href=\"https://a.b/c d(e)\"><table><tr><td>Go</td></tr></table></a>") == "[Go](https://a.b/c%20d%28e%29)"
+}
+
+test "broken html is still read" {
+    assert markdown("<p>a<p>b</div></p><script>x()") == "a\n\nb"
+    assert markdown("<a href='x") == ""
+    let deep = "<div>".repeat(1000)
+    deep.push("end")
+    assert markdown(deep) == "end"
+}
+
+test "the browser page blocks scripts before anything can run" {
+    let logo = Attachment { name: "l.png", content_type: "image/png", bytes: [1, 2, 3], content_id: .Some("logo") }
+    let page = browser_page(Message { html: .Some("<!DOCTYPE html><script>x()</script><img src=\"cid:logo\">"), attachments: [logo] }) ?? ""
+
+    assert page.starts_with("<!doctype html><meta")
+    assert page.find("default-src 'none'")? < page.find("<script>")?
+    assert page.contains("src=\"data:image/png;base64,AQID\"")
+    assert browser_page(Message {}) is .None
+}
