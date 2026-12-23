@@ -1,0 +1,78 @@
+[package]
+name = "nexus"
+version = "0.2.0"
+edition = "2024"
+rust-version = "1.99"
+license = "MIT"
+description = "A desktop console for Laravel apps in PHP, Rust and Go: tinker, logs and mail"
+repository = "https://github.com/mattmiranda55/nexus"
+publish = false
+default-run = "nexus"
+
+# Laravel for Rust expects the library to be called `app`.
+[lib]
+name = "app"
+
+[[bin]]
+name = "nexus"
+path = "src/main.rs"
+
+[dependencies]
+laravel-rust = { version = "0.4", default-features = false, features = ["database-sqlite"] }
+rune = { git = "https://github.com/anomalyco/rune", rev = "853ea709c1686806f5f3b7a5880ce0e8cf370fe0" }
+rune-kit = { git = "https://github.com/anomalyco/rune", rev = "853ea709c1686806f5f3b7a5880ce0e8cf370fe0", default-features = false, features = ["syntax", "markdown", "code-editor", "menu", "shell-layout", "table"] }
+rune-notify = { git = "https://github.com/anomalyco/rune", rev = "853ea709c1686806f5f3b7a5880ce0e8cf370fe0" }
+rune-laravel = { git = "https://github.com/mattmiranda55/rune-laravel", rev = "53e225afc673b314803468f17ba071066ca0410d" }
+
+base64 = "0.22"
+flate2 = "1"
+futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
+htmd = "0.8"
+mago-allocator = "=1.59.0"
+mago-database = "=1.59.0"
+mago-span = "=1.59.0"
+mago-syntax = "=1.59.0"
+mail-parser = "1.0"
+proc-macro2 = { version = "1", features = ["span-locations"] }
+regex = "1"
+rmcp = { version = "3.17", default-features = false, features = ["macros", "server", "transport-io"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+sha2 = "0.11"
+syn = { version = "2", features = ["full", "parsing"] }
+tar = { version = "0.4", default-features = false }
+tokio = { version = "1", features = ["fs", "io-util", "macros", "process", "rt-multi-thread", "sync", "time"] }
+tokio-tungstenite = "0.30"
+toml_edit = "0.25"
+tracing = "0.1"
+zip = { version = "9", default-features = false, features = ["deflate"] }
+
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1", features = ["process"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_System_Console"] }
+winreg = "0.56"
+
+[dev-dependencies]
+tempfile = "3"
+
+# What `rune bundle` packages: installers for macOS, Windows and Linux.
+[package.metadata.rune.bundle]
+name = "Nexus"
+id = "com.mattmiranda.nexus"
+icon = "resources/icon.svg"
+category = "public.app-category.developer-tools"
+copyright = "Copyright (c) 2026 Matt Miranda"
+
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
+opt-level = 1
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true
