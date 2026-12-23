@@ -1,0 +1,105 @@
+/// Runs code in real Laravel apps. Each test needs one, so they are left out with `--skip-tag live` and run with:
+///
+///     NEXUS_TEST_PHP_APP=/path/to/app blood test src --tag live-php
+namespace nexus.tinker
+
+priv struct Live {
+    machine: nexus.Machine,
+    project: nexus.store.Project,
+}
+
+priv fn live(variable: str) -> Live needs { std.sys.Env, std.sys.Fs } {
+    let machine = nexus.Machine.detect()
+    let path = machine.var(variable) ?? ""
+    let found = nexus.projects.detect(path)
+    // The variable has to be the path of a Laravel app...
+    assert found is .Some(_)
+    let language = found ?? nexus.store.Language.Php
+    let project = nexus.store.Project { id: 1, name: "live", path, language }
+    Live { machine, project }
+}
+
+priv fn Live.run(l: Live, code: str) -> Outcome needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    run(l.machine, l.project, code, .None, || false, |_stage| {})
+}
+
+priv fn queried(o: Outcome) -> u64 { if o.envelope is .Some(envelope) { envelope.queries.len() } else { 0 } }
+
+priv fn logged(o: Outcome) -> bool { !o.logs.filter { entry => entry.message.contains("from tinker") }.is_empty() }
+
+@tag("live", "live-php")
+test "a real PHP app" {
+    provide { std.sys.Host } {
+        let app = live("NEXUS_TEST_PHP_APP")
+
+        let users = app.run("echo 'hi';\nApp\\Models\\User::all()")
+        assert users.ok
+        assert users.raw.starts_with("hi")
+        assert queried(users) == 1
+
+        let rows = app.run("collect([['a' => 1], ['a' => 2]]); // two")
+        assert rows.envelope is .Some(envelope) && envelope.table is .Some(table) && table.columns == ["a"]
+        assert app.run("$$x = [1,\n 2];").raw == "[\n  1,\n  2,\n]"
+
+        let failed = app.run("throw new Exception('boom');")
+        assert !failed.ok
+        assert failed.raw.contains("boom")
+        assert !failed.raw.contains("null")
+
+        assert logged(app.run("logger()->error('from tinker'); 1"))
+    }
+}
+
+@tag("live", "live-go")
+test "a real Go app" {
+    provide { std.sys.Host } {
+        let app = live("NEXUS_TEST_GO_APP")
+
+        let users = app.run("model.Query[models.User]().Count(ctx)")
+        assert users.raw == "0"
+        assert queried(users) == 1
+        assert app.run("import \"fmt\"\nx, y := 1, 2\nfmt.Sprint(x)").raw == "\"1\""
+        assert app.run("os.Clearenv()").ok
+
+        let mistake = app.run("a := 1\nnope")
+        assert !mistake.ok
+        assert mistake.raw == "tinker:2: undefined: nope"
+
+        let error = app.run("strconv.Atoi(\"x\")")
+        assert !error.ok
+        assert error.raw.contains("invalid syntax")
+        assert !std.sys.Fs.exists(nexus.join(app.project.path, "nexus_tinker"))?
+
+        assert logged(app.run("slog.ErrorContext(ctx, \"from tinker\")"))
+    }
+}
+
+@tag("live", "live-rust")
+test "a real Rust app" {
+    provide { std.sys.Host } {
+        let app = live("NEXUS_TEST_RUST_APP")
+
+        let stages: Vec<str> = []
+        let users = run(app.machine, app.project, "User::query().count().await?;", .None, || false, |stage| {
+            stages.push(if stage is .Running { "running" } else { "building" })
+        })
+        assert users.ok
+        assert queried(users) == 1
+        assert stages[0] == "building"
+        assert stages[stages.len() - 1] == "running"
+
+        let shown = app.run("struct Plain; #[derive(Debug)] struct Shown(i32); println!(\"hi\"); Shown(4)")
+        assert shown.raw == "hi\nShown(\n    4,\n)"
+        assert shown.envelope is .Some(envelope) && envelope.type_name == "Shown"
+
+        let mistake = app.run("let a = 1;\nnope")
+        assert !mistake.ok
+        assert mistake.raw.contains("tinker:2:1")
+
+        let error = app.run("\"x\".parse::<i32>()?")
+        assert !error.ok
+        assert error.raw.contains("invalid digit")
+
+        assert logged(app.run("tracing::error!(\"from tinker\"); 1"))
+    }
+}
