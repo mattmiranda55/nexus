@@ -301,13 +301,13 @@ priv fn add_block(mut out: Vec<Block>, lines: Vec<str>) {
 
 /// A block's text without its marks, and the addresses it links to.
 fn flat(text: str) -> (str, Vec<str>) {
-    let out = ""
+    let out = std.bytes.Bytes.new()
     let links: Vec<str> = []
     let at: u64 = 0
     while at < text.len() {
         let b = text.byte(at)
         let starts = at == 0 || text.byte(at - 1) == '\n'
-        if starts && text.matches_at(at, "- ") { out.push("• "); at += 2; continue }
+        if starts && text.matches_at(at, "- ") { out.push_str("• "); at += 2; continue }
         // A backslash marks what isn't Markdown, or the end of a line...
         if b == '\\' && at + 1 < text.len() && !nexus.is_word(text.byte(at + 1)) {
             out.push_byte(text.byte(at + 1))
@@ -318,7 +318,7 @@ fn flat(text: str) -> (str, Vec<str>) {
             let middle = text.find_from("](", at) ?? text.len()
             let end = text.find_from(")", middle) ?? text.len()
             if end < text.len() {
-                out.push(nexus.cut(text, at + 1, middle).replace("**", ""))
+                out.push_str(nexus.cut(text, at + 1, middle).replace("*", ""))
                 let url = nexus.cut(text, middle + 2, end)
                 if !links.contains(url) { links.push(url) }
                 at = end + 1
@@ -329,5 +329,5 @@ fn flat(text: str) -> (str, Vec<str>) {
         out.push_byte(b)
         at += 1
     }
-    (out, links)
+    (std.text.from_utf8_lossy(out.view_of()), links)
 }

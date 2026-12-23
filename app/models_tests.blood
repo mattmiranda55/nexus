@@ -157,3 +157,8 @@ test "mail's markdown becomes blocks" {
     assert found[4].kind is .Code && found[4].text == "x\n\n- y"
     assert found[5].kind is .Rule
 }
+
+test "mail and queries aren't always in English" {
+    assert flat("Größe **ändern** \\é — [Übersicht](https://ä.de) 日本").0 == "Größe ändern é — Übersicht 日本"
+    assert shape("select * from \"größe\" where café = 'über' and id = 12") == shape("select * from \"größe\" where café = 'x' and id = 7")
+}

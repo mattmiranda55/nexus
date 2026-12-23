@@ -12,9 +12,6 @@ concurrency:
   group: ci-${{ github.event_name }}-${{ github.ref }}
   cancel-in-progress: ${{ github.ref_type != 'tag' }}
 
-env:
-  CARGO_TERM_COLOR: always
-
 jobs:
   check:
     # A branch in this repository already ran on push.
@@ -23,81 +20,69 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
+        os: [ubuntu-24.04, macos-latest]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 60
-    env:
-      CARGO_PROFILE_DEV_DEBUG: 0
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v7
-      - name: Install the toolchain from rust-toolchain.toml
-        run: rustup toolchain install
-      - uses: Swatinem/rust-cache@v2
-      - run: cargo fmt --check
-      - run: cargo clippy --all-targets --locked -- -D warnings
-      - run: cargo test --locked
-
-  # Unsigned installers, for master, version tags and runs started by hand.
-  package:
-    if: github.event_name != 'pull_request' && (github.ref == 'refs/heads/master' || github.ref_type == 'tag' || github.event_name == 'workflow_dispatch')
-    name: Package (${{ matrix.name }})
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - { name: macos-arm64, os: macos-latest, target: aarch64-apple-darwin, formats: app }
-          - { name: macos-x64, os: macos-latest, target: x86_64-apple-darwin, formats: app }
-          - { name: windows-x64, os: windows-latest, target: x86_64-pc-windows-msvc, formats: "win-setup,win-zip" }
-          - { name: linux-x64, os: ubuntu-latest, target: x86_64-unknown-linux-gnu, formats: "deb,tar-gz" }
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 90
-    steps:
-      - uses: actions/checkout@v7
-      - name: Install the toolchain from rust-toolchain.toml
+      - run: scripts/install-blood
+      - run: echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+      - name: Use the C compiler that can build the window on Linux
+        if: runner.os == 'Linux'
         run: |
-          rustup toolchain install
-          rustup target add ${{ matrix.target }}
-      - uses: Swatinem/rust-cache@v2
-        with:
-          key: ${{ matrix.target }}
-      - name: Install the rune command, at the revision in Cargo.toml
-        shell: bash
-        run: |
-          rev=$(sed -n 's/^rune = .*rev = "\([0-9a-f]*\)".*/\1/p' Cargo.toml)
-          cargo install --git https://github.com/anomalyco/rune --rev "$rev" --locked rune-cli
-      - run: rune bundle --target ${{ matrix.target }} --format ${{ matrix.formats }} --out-dir dist
-      # Not Rune's own dmg: it lets hdiutil guess the size, which can come out too small.
-      - name: Make the disk image
-        if: runner.os == 'macOS'
-        run: |
-          mkdir image
-          mv dist/Nexus.app image/
-          ln -s /Applications image/Applications
-          megabytes=$(( $(du -sm image | cut -f1) + 100 ))
-          hdiutil create -volname Nexus -srcfolder image -size "${megabytes}m" -fs HFS+ -format UDZO "dist/nexus-${{ matrix.name }}.dmg"
+          echo "BLOOD_CC=$PWD/scripts/cc-linux" >> "$GITHUB_ENV"
+          echo "CLANG=clang-19" >> "$GITHUB_ENV"
+      - run: blood test src --skip-tag live
+      - run: blood test app --timeout 60
+      - run: blood build app --release -o nexus
+      - run: ./nexus --version
       - uses: actions/upload-artifact@v7
         with:
-          name: nexus-${{ matrix.name }}
+          name: nexus-${{ runner.os }}
+          path: nexus
           if-no-files-found: error
-          path: |
-            dist/*.dmg
-            dist/*.exe
-            dist/*.zip
-            dist/*.deb
-            dist/*.tar.gz
+      # Blood has no compiler for Windows to download yet, so the program is compiled to LLVM's
+      # language here and to machine code there.
+      - name: Compile for Windows
+        if: runner.os == 'Linux'
+        run: |
+          blood build app --emit-ir --target x86_64-pc-windows-msvc -o windows
+          tar -czf windows.tar.gz windows
+      - uses: actions/upload-artifact@v7
+        if: runner.os == 'Linux'
+        with:
+          name: windows-ir
+          path: windows.tar.gz
+          retention-days: 1
 
-  # A version tag gets a draft release, for a person to look over and publish.
-  release:
-    needs: [check, package]
-    if: github.ref_type == 'tag' && startsWith(github.ref_name, 'v')
-    runs-on: ubuntu-latest
-    permissions:
-      contents: write
+  windows:
+    needs: check
+    if: ${{ !cancelled() }}
+    name: Build (windows-latest)
+    runs-on: windows-latest
+    timeout-minutes: 45
     steps:
       - uses: actions/download-artifact@v8
         with:
-          path: dist
-          merge-multiple: true
-      - run: gh release create "$GITHUB_REF_NAME" dist/* --draft --generate-notes --repo "$GITHUB_REPOSITORY"
-        env:
-          GH_TOKEN: ${{ github.token }}
+          name: windows-ir
+      - run: tar -xzf windows.tar.gz
+      - run: windows\bootstrap.ps1
+      - run: Move-Item windows\blood0.exe nexus.exe
+      - name: Run what doesn't need a window
+        run: |
+          $env:NEXUS_DATA_DIR = "$PWD\data"
+          .\nexus.exe --version
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          New-Item -ItemType Directory app | Out-Null
+          Set-Content app\artisan '<?php'
+          Set-Content app\composer.json '{"require":{"laravel/framework":"^12.0"}}'
+          .\nexus.exe projects:add app
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          $answer = '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"list_projects","arguments":{}}}' | .\nexus.exe mcp:serve
+          Write-Output $answer
+          if ($answer -notmatch 'artisan|app') { exit 1 }
+      - uses: actions/upload-artifact@v7
+        with:
+          name: nexus-Windows
+          path: nexus.exe
+          if-no-files-found: error

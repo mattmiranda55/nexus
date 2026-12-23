@@ -264,6 +264,7 @@ fn App.select(mut s: App, id: i64) {
 }
 
 fn App.close(mut s: App) {
+    if s.dialog is .Some(_) { s.focus = .Some(.Code) }
     s.popup = .None
     s.dialog = .None
     s.saving = []

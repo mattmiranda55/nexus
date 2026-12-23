@@ -9,7 +9,8 @@ struct Suspect { shape: str, count: u64 }
 
 /// The query without its literals, so that ones differing only by an id look the same.
 fn shape(sql: str) -> str {
-    let out = ""
+    let out = std.bytes.Bytes.new()
+    let spaced = true
     let n = sql.len()
     let at: u64 = 0
     while at < n {
@@ -17,24 +18,27 @@ fn shape(sql: str) -> str {
         let word_before = at > 0 && nexus.is_word(sql.byte(at - 1))
         if b == '\'' {
             at = (sql.find_from("'", at + 1) ?? (n - 1)) + 1
-            out.push("?")
+            out.push_str("?")
         } else if b == '$' && at + 1 < n && nexus.is_digit(sql.byte(at + 1)) {
             at += 1
             while at < n && nexus.is_digit(sql.byte(at)) { at += 1 }
-            out.push("?")
+            out.push_str("?")
         } else if nexus.is_digit(b) && !word_before {
             let from = at
             while at < n && nexus.is_digit(sql.byte(at)) { at += 1 }
-            if at < n && nexus.is_word(sql.byte(at)) { out.push(nexus.cut(sql, from, at)) } else { out.push("?") }
+            if at < n && nexus.is_word(sql.byte(at)) { out.push_str(nexus.cut(sql, from, at)) } else { out.push_str("?") }
         } else if b == ' ' || b == '\n' || b == '\t' || b == '\r' {
-            if !out.is_empty() && !out.ends_with(" ") { out.push(" ") }
+            if !spaced { out.push_byte(' ') }
+            spaced = true
             at += 1
+            continue
         } else {
             out.push_byte(b)
             at += 1
         }
+        spaced = false
     }
-    out.trim().clone()
+    std.text.from_utf8_lossy(out.view_of()).trim().clone()
 }
 
 /// How often each query's shape ran.
