@@ -30,6 +30,9 @@ pub fn url(editor: str, file: str, line: u64) -> str {
     shape.replace("LINE", "$line").replace("FILE", url_path(file))
 }
 
+/// What the system opens a file or a folder with.
+pub fn file_url(path: str) -> str { "file://${url_path(path)}" }
+
 /// The path with forward slashes, a leading one even before a Windows drive, and everything else
 /// a URL gives a meaning to escaped.
 fn url_path(file: str) -> str {

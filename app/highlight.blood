@@ -1,0 +1,79 @@
+/// Colours for the code in the editor. It only needs to tell words, strings and comments apart.
+namespace nexus.app
+
+@derive(Copy, Eq, Show)
+enum Ink { Plain, Keyword, Call, Type, Text, Number, Comment, Mark }
+
+@derive(Copy, Eq, Show)
+struct Span { from: u64, to: u64, ink: Ink }
+
+priv fn is_keyword(word: str, language: nexus.store.Language) -> bool {
+    let words = match language {
+        .Php => " abstract and array as break case catch class clone const continue declare default do echo else elseif enum extends false final finally fn for foreach function global if implements instanceof interface isset match namespace new null or print private protected public readonly return self static switch throw trait true try unset use var while yield "
+        .Rust => " as async await break const continue crate dyn else enum extern false fn for if impl in let loop match mod move mut pub ref return self Self static struct super trait true type unsafe use where while "
+        .Go => " break case chan const continue default defer else fallthrough false for func go goto if import interface iota map nil package range return select struct switch true type var "
+    }
+    words.contains(" $word ")
+}
+
+/// The coloured parts, in order. What's between them is plain.
+fn highlight(text: str, language: nexus.store.Language) -> Vec<Span> {
+    let spans: Vec<Span> = []
+    let n = text.len()
+    let at: u64 = 0
+    while at < n {
+        let b = text.byte(at)
+        let from = at
+        let ink = Ink.Plain
+        if text.matches_at(at, "//") || (b == '#' && language is .Php && !text.matches_at(at, "#[")) {
+            at = line_to(text, at)
+            ink = .Comment
+        } else if text.matches_at(at, "/*") {
+            let end = text.find_from("*/", at + 2) ?? n
+            at = if end < n { end + 2 } else { n }
+            ink = .Comment
+        } else if b == '"' || b == '`' || (b == '\'' && !is_lifetime(text, at, language)) {
+            at = string_end(text, at, b == '`' && language is .Go)
+            ink = .Text
+        } else if nexus.is_digit(b) {
+            while at < n && (nexus.is_word(text.byte(at)) || (text.byte(at) == '.' && at + 1 < n && nexus.is_digit(text.byte(at + 1)))) { at += 1 }
+            ink = .Number
+        } else if b == '$' || b == '\'' {
+            at += 1
+            while at < n && nexus.is_word(text.byte(at)) { at += 1 }
+        } else if nexus.is_word(b) {
+            while at < n && nexus.is_word(text.byte(at)) { at += 1 }
+            let word = nexus.cut(text, from, at)
+            let next = if at < n { text.byte(at) } else { 0 }
+            ink = if is_keyword(word, language) { .Keyword } else if next == '(' || (next == '!' && language is .Rust) { .Call } else if b >= 'A' && b <= 'Z' { .Type } else { .Plain }
+        } else {
+            at += 1
+            ink = if b < 128 && b > ' ' { .Mark } else { .Plain }
+        }
+        if ink is .Plain { continue }
+        let count = spans.len()
+        if count > 0 && spans[count - 1].to == from && spans[count - 1].ink == ink {
+            spans[count - 1].to = at
+        } else {
+            spans.push(Span { from, to: at, ink })
+        }
+    }
+    spans
+}
+
+/// `'a` in Rust isn't the start of a character.
+priv fn is_lifetime(text: str, at: u64, language: nexus.store.Language) -> bool {
+    if !(language is .Rust) || at + 2 >= text.len() { return false }
+    nexus.is_letter(text.byte(at + 1)) && text.byte(at + 2) != '\''
+}
+
+priv fn string_end(text: str, from: u64, raw: bool) -> u64 {
+    let quote = text.byte(from)
+    let i = from + 1
+    while i < text.len() {
+        let b = text.byte(i)
+        if b == quote { return i + 1 }
+        i += if b == '\\' && !raw { 2 } else { 1 }
+    }
+    text.len()
+}

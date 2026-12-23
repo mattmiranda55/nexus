@@ -1,0 +1,273 @@
+/// The threads that wait, so that the window never has to.
+///
+/// Jobs go out over one channel per kind of work and answers come back over another. What
+/// something long-lived should be doing, such as which log to follow, is in `Wanted`.
+namespace nexus.app
+
+/// What the window wants of the threads right now.
+struct Wanted {
+    quit: bool = false,
+    /// The runs that weren't stopped.
+    runs: Vec<u64> = [],
+    /// The log to follow: which following it is, and the project's folder.
+    log: u64 = 0,
+    folder: str = "",
+    /// The mail server to listen to.
+    mail: Option<nexus.mail.Server> = .None,
+    /// Whether Nexus should run its own Mailpit, whether it's running, and whether it failed.
+    own: bool = false,
+    serving: bool = false,
+    failed: bool = false,
+}
+
+fn quitting(w: std.sync.Mutex<Wanted>) -> bool { w.with { s => s.quit } }
+fn wants_run(w: std.sync.Mutex<Wanted>, serial: u64) -> bool { w.with { s => !s.quit && s.runs.contains(serial) } }
+fn log_of(w: std.sync.Mutex<Wanted>) -> (u64, str) { w.with { s => (s.log, s.folder.clone()) } }
+fn mail_of(w: std.sync.Mutex<Wanted>) -> Option<nexus.mail.Server> { w.with { s => if s.quit { .None } else { s.mail.clone() } } }
+fn wants_own(w: std.sync.Mutex<Wanted>) -> bool { w.with { s => s.own && !s.quit } }
+fn is_serving(w: std.sync.Mutex<Wanted>) -> bool { w.with { s => s.serving } }
+fn set_own(w: std.sync.Mutex<Wanted>, own: bool) { w.with { mut s => s.own = own && !s.failed } }
+fn forgive(w: std.sync.Mutex<Wanted>) { w.with { mut s => s.failed = false } }
+fn set_serving(w: std.sync.Mutex<Wanted>, on: bool) { w.with { mut s => s.serving = on } }
+fn give_up(w: std.sync.Mutex<Wanted>) { w.with { mut s => s.failed = true; s.own = false } }
+
+struct Broken { title: str, text: str }
+
+/// Does jobs until the channel closes.
+fn work(jobs: std.sync.Channel<Job>, replies: std.sync.Channel<Reply>, w: std.sync.Mutex<Wanted>, m: nexus.Machine)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, http.Client }
+{
+    loop {
+        let job = (try jobs.recv()).ok() ?? return
+        try {
+            provide { sql.sqlite.Open(m.database(), .{}) } { perform(job, replies, w, m)? }
+        } catch {
+            Broken { title, text } => say(replies, .Failed { title: title.clone(), text: text.clone() }),
+            e => say(replies, .Failed { title: "Nexus's database didn't answer", text: nexus.store.explain(e) }),
+        }
+    }
+}
+
+fn say(replies: std.sync.Channel<Reply>, move reply: Reply) { let _ = replies.send(move reply) }
+
+priv fn stored(e: sql.Error) -> Broken { Broken { title: "Nexus's database didn't answer", text: nexus.store.explain(e) } }
+
+priv fn perform(job: Job, replies: std.sync.Channel<Reply>, w: std.sync.Mutex<Wanted>, m: nexus.Machine)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, http.Client, sql.Db } fails { Broken, sql.Error }
+{
+    match job {
+        .Activate { id } => nexus.store.activate(id)?
+        .AddProject { path } => {
+            let added = try { nexus.projects.add(path, m.data)? } catch { e => fail Broken { title: "The project wasn't added", text: e.text() } }
+            say(replies, .Projects { projects: nexus.store.projects()?, open: .Some(added.id) })
+        }
+        .RemoveProject { id } => {
+            nexus.store.remove_project(id)?
+            say(replies, .Projects { projects: nexus.store.projects()?, open: .None })
+        }
+        .SaveCode { id, code } => {
+            nexus.store.save_scratch(id, code)?
+            say(replies, .Saved { id, code: code.clone() })
+        }
+        .SaveSettings { settings, look } => {
+            nexus.store.save_settings(settings)?
+            if look { say(replies, .LookForMail) }
+        }
+        .Record { id, code, ms } => nexus.store.record_run(id, code, false, ms)?
+        .History { id } => {
+            let now = std.sys.Clock.wall()
+            let past: Vec<Past> = []
+            for r in nexus.store.history(id)? { past.push(Past { id: r.id, code: r.code.clone(), ok: r.ok, ms: r.duration_ms, when: when(stored_time(r.created_at), now) }) }
+            say(replies, .Runs { id, runs: past })
+        }
+        .ClearHistory { id } => nexus.store.clear_history(id)?
+        .Run { serial, project, code, php_path } => {
+            let outcome = nexus.tinker.run(m, project, code, php_path, || !wants_run(w, serial), |stage| {
+                let line = match stage { .Running => "Running…", .Building { line } => if line.trim().is_empty() { "Building…" } else { line.trim().clone() } }
+                say(replies, .Stage { serial, line })
+            })
+            // The window recorded a run that it stopped...
+            if !wants_run(w, serial) { return }
+            let (ok, ms) = (outcome.ok, outcome.elapsed_ms)
+            say(replies, .Ran { serial, outcome: move outcome })
+            nexus.store.record_run(project.id, code, ok, ms)?
+        }
+        .FindMail => find_mail(replies, w, m)?
+        .ListMail { server } => {
+            let now = std.sys.Clock.wall()
+            let listed: Vec<Listed> = []
+            // One that stopped is noticed by the next look, so there's nothing to say here...
+            let found = (try server.messages(m.data)).ok() ?? return
+            for s in found { listed.push(Listed { summary: s.clone(), when: when(s.date, now) }) }
+            say(replies, .Inbox { server: server.key(), messages: listed })
+        }
+        .OpenMail { server, id } => {
+            let message = try { server.message(id)? } catch { e => fail Broken { title: OPEN_FAILED, text: e.reason.clone() } }
+            let markdown = if message.html is .Some(html) { nexus.mail.markdown(html) } else { "" }
+            let at = when(message.date, std.sys.Clock.wall())
+            say(replies, .Mail { id: id.clone(), message: move message, markdown, when: at })
+            let _ = try server.mark_read(id, m.data)
+        }
+        .DeleteMail { server } => {
+            try { server.delete_all()? } catch { e => fail Broken { title: "The mail wasn't deleted", text: e.reason.clone() } }
+            say(replies, .MailChanged)
+        }
+        .CheckWiring { projects, server } => say(replies, .Wiring { links: [link(p, server) for p in projects] })
+        .Connect { project, server } => {
+            let done = try { nexus.mail.connect(project, server)? } catch { e => fail Broken { title: "${project.name} wasn't connected", text: e.reason.clone() } }
+            say(replies, .Told { title: "${project.name} now sends its mail here", text: std.text.join(done, "\n") })
+            let given: Option<nexus.mail.Server> = .Some(server.clone())
+            say(replies, .Wiring { links: [link(p, given) for p in nexus.store.projects()?] })
+        }
+        .Pin { key } => {
+            nexus.store.pin_mail(key)?
+            say(replies, .LookForMail)
+        }
+        .EmptyLog { path } => try { nexus.logs.clear(path)? } catch { e => fail Broken { title: "The log wasn't emptied", text: nexus.explain(e) } }
+        .DailyLog { path } => {
+            let changed = try { nexus.logs.enable_daily_file(path)? } catch { e => fail Broken { title: "The .env file wasn't changed", text: nexus.explain(e) } }
+            say(replies, .Told { title: if changed { "Restart the app to log to a file" } else { "The app already logs to a file" }, text: "LOG_CHANNEL includes the daily file, in storage/logs." })
+        }
+        .CheckMailpit => say(replies, .Mailpit { state: if nexus.mailpit.installed(m) is .Some(_) { .Installed } else { .Absent } })
+        .Download => {
+            let done = try nexus.mailpit.download(m)
+            say(replies, .Mailpit { state: if nexus.mailpit.installed(m) is .Some(_) { .Installed } else { .Absent } })
+            if done is .Err(e) { fail Broken { title: "Mailpit wasn't downloaded", text: e.reason.clone() } }
+        }
+        .Mode { mode } => {
+            quiet(w)
+            let done = try nexus.mailpit.set_mode(nexus.mail.Config.of(m), mode)
+            after_mode(replies, w, m)?
+            if done is .Err(e) { fail Broken { title: "Mailpit's mode wasn't changed", text: e.reason.clone() } }
+        }
+        .RemoveMailpit => {
+            quiet(w)
+            let done = try nexus.mailpit.remove(nexus.mail.Config.of(m))
+            after_mode(replies, w, m)?
+            if done is .Err(e) { fail Broken { title: "Mailpit wasn't removed", text: e.reason.clone() } }
+        }
+        .Write { path, bytes } => {
+            try { std.sys.Fs.write(path, bytes)? } catch { e => fail Broken { title: "The file wasn't saved", text: nexus.explain(e) } }
+            say(replies, .Told { title: "Saved ${nexus.file_name(path)}", text: "" })
+        }
+        .Page { html } => {
+            let path = nexus.join(m.data, "storage/app/message.html")
+            try { std.sys.Fs.write(path, std.bytes.of_str(html))? } catch { e => fail Broken { title: "The message didn't open", text: nexus.explain(e) } }
+            launch(nexus.editor.file_url(path), "The browser didn't open")?
+        }
+        .OpenFile { editor, file, line } => launch(nexus.editor.url(editor, file, line), "The editor didn't open")?
+        .OpenUrl { url } => launch(url, "The link didn't open")?
+        .OpenFolder { path } => launch(nexus.editor.file_url(path), "The folder didn't open")?
+    }
+}
+
+priv fn launch(url: str, title: str) needs { std.sys.Process } fails { Broken } {
+    try { nexus.editor.open(url)? } catch { e => fail Broken { title: title.clone(), text: e.text() } }
+}
+
+priv fn link(p: nexus.store.Project, server: Option<nexus.mail.Server>) -> Link needs { std.sys.Fs } {
+    Link { project: p.id, sender: nexus.mail.sender(p), wiring: if server is .Some(s) { .Some(nexus.mail.wiring(p, s)) } else { .None } }
+}
+
+/// Stops Nexus's own Mailpit, and waits until it has.
+priv fn quiet(w: std.sync.Mutex<Wanted>) needs { std.sys.Clock } {
+    set_own(w, false)
+    let tries: u64 = 0
+    while is_serving(w) && tries < 60 { std.sys.Clock.sleep(std.time.millis(100)); tries += 1 }
+}
+
+priv fn after_mode(replies: std.sync.Channel<Reply>, w: std.sync.Mutex<Wanted>, m: nexus.Machine) needs { std.sys.Fs, sql.Db } fails { sql.Error } {
+    forgive(w)
+    say(replies, .MailpitMode { mode: nexus.store.settings()?.mailpit_mode })
+    say(replies, .Mailpit { state: if nexus.mailpit.installed(m) is .Some(_) { .Installed } else { .Absent } })
+    say(replies, .LookForMail)
+}
+
+/// Looks for running mail servers, and starts Nexus's own when there's none and it should.
+priv fn find_mail(replies: std.sync.Channel<Reply>, w: std.sync.Mutex<Wanted>, m: nexus.Machine)
+    needs { std.sys.Fs, std.sys.Clock, http.Client, sql.Db } fails { sql.Error }
+{
+    let settings = nexus.store.settings()?
+    let config = nexus.mail.Config.of(m)
+    let found = nexus.mail.detect(config, settings)
+    if nexus.mailpit.wanted(m, settings, found) && !is_serving(w) {
+        set_own(w, true)
+        let tries: u64 = 0
+        while tries < 20 && found.active is .None && wants_own(w) {
+            std.sys.Clock.sleep(std.time.millis(150))
+            found = nexus.mail.detect(config, settings)
+            tries += 1
+        }
+    }
+    say(replies, .Found { found })
+}
+
+/// Follows the log of whichever project is open.
+fn follow(replies: std.sync.Channel<Reply>, w: std.sync.Mutex<Wanted>) needs { std.sys.Fs, std.sys.Clock } {
+    let serial: u64 = 0
+    let follower = nexus.logs.Follower.new("")
+    let waited: i64 = 0
+    while !quitting(w) {
+        let (now, folder) = log_of(w)
+        if now != serial {
+            serial = now
+            follower = nexus.logs.Follower.new(folder)
+            waited = nexus.logs.POLL_MS
+        }
+        if waited >= nexus.logs.POLL_MS {
+            waited = 0
+            if !folder.is_empty() {
+                let updates = follower.poll()
+                if !updates.is_empty() { say(replies, .Log { serial, updates }) }
+            }
+        }
+        std.sys.Clock.sleep(std.time.millis(50))
+        waited += 50
+    }
+}
+
+/// Listens to the mail server for new messages.
+fn listen(replies: std.sync.Channel<Reply>, w: std.sync.Mutex<Wanted>)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+{
+    while !quitting(w) {
+        if mail_of(w) is .Some(server) {
+            nexus.mail.watch(server, || !(mail_of(w) is .Some(now) && now == server), || say(replies, .MailChanged))
+        }
+        std.sys.Clock.sleep(std.time.millis(100))
+    }
+}
+
+/// Runs Nexus's own Mailpit while it's wanted.
+fn serve(replies: std.sync.Channel<Reply>, w: std.sync.Mutex<Wanted>, m: nexus.Machine) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let config = nexus.mail.Config.of(m)
+    while !quitting(w) {
+        if wants_own(w) {
+            set_serving(w, true)
+            let ended = nexus.mailpit.run(config, || !wants_own(w))
+            set_serving(w, false)
+            if ended is .Some(why) {
+                // Starting it again would fail the same way, so that waits for the user...
+                give_up(w)
+                say(replies, .Failed { title: "Nexus's Mailpit stopped", text: why.clone() })
+            }
+        }
+        std.sys.Clock.sleep(std.time.millis(100))
+    }
+}
+
+/// The database keeps UTC, as Laravel does.
+priv fn stored_time(text: Option<str>) -> Option<std.time.Timestamp> {
+    let given = text.clone()?
+    (try std.time.parse_rfc3339("${given.replace(" ", "T")}Z")).ok()
+}
+
+/// The time today, or the day before that, where the user is.
+fn when(at: Option<std.time.Timestamp>, now: std.time.Timestamp) -> str needs { std.sys.Clock } {
+    let .Some(then) = at else { return "" }
+    let a = (try std.time.local(then)).ok() ?? std.time.utc(then)
+    let b = (try std.time.local(now)).ok() ?? std.time.utc(now)
+    if a.date.year != b.date.year { std.time.format_civil(a, "%-d %b %Y") }
+    else if a.date.month == b.date.month && a.date.day == b.date.day { std.time.format_civil(a, "%H:%M") }
+    else { std.time.format_civil(a, "%-d %b, %H:%M") }
+}

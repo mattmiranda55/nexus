@@ -1,0 +1,133 @@
+/// The active project's log, as it's followed.
+namespace nexus.app
+
+/// How many entries stay on screen.
+const KEPT: u64 = 2000
+priv const BETWEEN_ALERTS: u64 = 5000000000
+
+@derive(Eq, Show)
+enum Following { Opening, File { path: str }, Missing }
+
+/// One line of the list: an entry, and how many just like it came after it.
+@derive(Copy, Eq, Show)
+struct Row { index: u64, id: u64, repeats: u64 }
+
+struct Logs {
+    /// Which project's following this is. Updates from an earlier one are ignored.
+    serial: u64 = 0,
+    status: Following = .Opening,
+    entries: nexus.logs.Accumulator = nexus.logs.Accumulator.new(KEPT),
+    /// The entries that pass the filters, with repeats folded together.
+    rows: Vec<Row> = [],
+    search: str = "",
+    /// Empty shows every level.
+    levels: Vec<nexus.logs.Level> = [],
+    /// Only what was logged during one run.
+    window: Option<nexus.logs.TimeWindow> = .None,
+    expanded: Vec<u64> = [],
+    top: f32 = 0.0,
+    /// Stay at the newest entry.
+    stick: bool = true,
+    alerted: Option<u64> = .None,
+}
+
+fn Logs.show_all(mut l: Logs) {
+    l.search = ""
+    l.levels = []
+    l.window = .None
+}
+
+fn Logs.shows(l: Logs, e: nexus.logs.Entry) -> bool {
+    if l.window is .Some(w) && !w.contains(e) { return false }
+    (l.levels.is_empty() || l.levels.contains(e.level)) && e.matches(l.search)
+}
+
+/// One exception thrown in a loop shows as one row with a count.
+fn Logs.refresh(mut l: Logs) {
+    let rows: Vec<Row> = []
+    let last: Option<u64> = .None
+    for i in 0..l.entries.entries.len() {
+        if !l.shows(l.entries.entries[i]) { continue }
+        let count = rows.len()
+        if last is .Some(before) && same(l.entries.entries[before], l.entries.entries[i]) {
+            rows[count - 1].repeats += 1
+        } else {
+            rows.push(Row { index: i, id: l.entries.entries[i].id, repeats: 1 })
+        }
+        last = .Some(i)
+    }
+    l.rows = rows
+}
+
+priv fn same(a: nexus.logs.Entry, b: nexus.logs.Entry) -> bool { a.level == b.level && a.message == b.message && a.details == b.details }
+
+/// Takes in a change, and returns the id of the first entry that was appended.
+fn Logs.apply(mut l: Logs, update: nexus.logs.Update) -> Option<u64> {
+    let first: Option<u64> = .None
+    match update {
+        .Opened { path, recent } => {
+            l.status = .File { path: path.clone() }
+            l.entries.clear()
+            let _ = l.entries.push(recent)
+        }
+        .Reset => l.entries.clear()
+        .Text { text } => first = .Some(l.entries.push(text))
+        .Missing => { l.status = .Missing; l.entries.clear() }
+    }
+    l.refresh()
+    first
+}
+
+/// The levels there are, and those being filtered by.
+fn Logs.levels_present(l: Logs) -> Vec<nexus.logs.Level> {
+    let out: Vec<nexus.logs.Level> = []
+    for i in 0..nexus.logs.LEVELS.len() {
+        let level = nexus.logs.LEVELS[i]
+        if l.levels.contains(level) || l.entries.entries.any(|e| e.level == level) { out.push(level) }
+    }
+    out
+}
+
+fn App.log_changed(mut s: App, update: nexus.logs.Update) {
+    let .Some(first) = s.logs.apply(update) else { return }
+    let recently = s.logs.alerted is .Some(at) && s.now - at < BETWEEN_ALERTS
+    if !s.settings.notify_errors || recently || s.focused { return }
+    let .Some(project) = s.active() else { return }
+    let i = s.logs.entries.entries.len()
+    while i > 0 && s.logs.entries.entries[i - 1].id >= first {
+        i -= 1
+        let entry = s.logs.entries.entries[i].clone()
+        if entry.level.is_error() {
+            let level = entry.level.name()
+            s.post("log-${project.id}", "${nexus.cut(level, 0, 1).upper()}${nexus.cut(level, 1, level.len())} in ${project.name}", nexus.shorten(entry.message, 200))
+            s.logs.alerted = .Some(s.now)
+            return
+        }
+    }
+}
+
+/// Shows what was logged during a run.
+fn App.show_run_logs(mut s: App) {
+    let window: Option<nexus.logs.TimeWindow> = .None
+    if s.at() is .Some(i) && s.tinkers[i].result is .Some(r) { window = r.window.clone() }
+    s.tab = .Logs
+    s.logs.show_all()
+    s.logs.window = window
+    s.logs.refresh()
+}
+
+/// The frames in the project's own code, or all of them when there are none, without repeats.
+fn own_frames(frames: Vec<nexus.logs.Frame>) -> Vec<nexus.logs.Frame> {
+    let own: Vec<nexus.logs.Frame> = []
+    for pass in 0..2u64 {
+        for f in frames {
+            let outside = f.file.replace("\\", "/").split("/").any(|part| part == "vendor" || part == "registry" || part == "mod")
+            if (pass == 1 || !outside) && !own.contains(f) { own.push(f.clone()) }
+        }
+        if !own.is_empty() { break }
+    }
+    own
+}
+
+/// A text without the project's folder, which every line of a trace starts with.
+fn relative(text: str, folder: str) -> str { text.replace("$folder/", "").replace("$folder\\", "") }

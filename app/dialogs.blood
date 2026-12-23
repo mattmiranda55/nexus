@@ -1,0 +1,152 @@
+/// The Settings and Run history dialogs.
+namespace nexus.app
+
+priv fn section(mut v: ui.View<Msg>, k: Look, title: str) {
+    let style = strong(mut v, 12.5, k.muted)
+    v.text("section-$title", title, style)
+}
+
+/// A label with its control at the other end of the row.
+@inline
+priv fn setting(mut v: ui.View<Msg>, k: Look, label: str, hint: str, control: |mut ui.View<Msg>| -> ()) {
+    let row = v.open_row(label, ui.Box { w: .Fill, gap: 16.0, align: .Center })
+    about(mut v, k, label, hint)
+    control(mut v)
+    v.end(move row)
+}
+
+priv fn about(mut v: ui.View<Msg>, k: Look, label: str, hint: str) {
+    v.col("about", ui.Box { w: .Fill, gap: 2.0 }) { mut v =>
+        let text = plain(mut v, 13.0, k.text)
+        v.text_box("label", label, .Fill, .Hug, text)
+        let small = plain(mut v, SMALL_PT, k.muted)
+        if !hint.is_empty() { v.text_box("hint", hint, .Fill, .Hug, small) }
+    }
+}
+
+/// A label above a text field, and what it's for below.
+priv fn field(mut v: ui.View<Msg>, k: Look, key: str, label: str, hint: str, example: str, value: str, send: |move str| -> Msg) {
+    v.col("field-$key", ui.Box { w: .Fill, gap: 5.0 }) { mut v =>
+        let text = plain(mut v, 13.0, k.text)
+        v.text("label", label, text)
+        input(mut v, k, key, example, value, .Fill, send)
+        let small = plain(mut v, SMALL_PT, k.muted)
+        v.text_box("hint", hint, .Fill, .Hug, small)
+    }
+}
+
+fn settings_dialog(mut v: ui.View<Msg>, k: Look, s: App, h: f32) {
+    let tall = if h - 190.0 > 520.0 { 520.0 } else { h - 190.0 }
+    modal(mut v, k, "settings-dialog", "Settings", 560.0) { mut v =>
+        v.scroll("settings-body", ui.Box { w: .Fill, h: px(tall), gap: 16.0, pad: ui.Insets { left: 0.0, top: 0.0, right: 12.0, bottom: 0.0 } }) { mut v =>
+            section(mut v, k, "General")
+            setting(mut v, k, "Theme", "") { mut v =>
+                choices(mut v, k, "theme", ["Dark", "Light"], .Some(if s.settings.theme is .Dark { 0 } else { 1 }), |i| .Theme { theme: if i == 0 { .Dark } else { .Light } })
+            }
+            let editors = nexus.editor.all()
+            let editor = if editors.find(|e| e.name == s.settings.editor) is .Some(e) { e.label.clone() } else { "VS Code" }
+            setting(mut v, k, "Editor", "Opens files from stack traces.") { mut v =>
+                button(mut v, k, "editor", "$editor ▾", .Quiet, .Open { popup: .Editors })
+            }
+            if s.popup is .Some(.Editors) {
+                options(mut v, k, "editors") { mut v =>
+                    for e in editors { menu_item(mut v, k, e.name, e.label, false, e.name == s.settings.editor, .Editor { name: e.name.clone() }) }
+                }
+            }
+            field(mut v, k, "php-path", "PHP binary", "For PHP projects. Leave it empty to use the project's own, then Herd's or the one on your PATH.", "Found automatically", s.form.php_path, |move text| .PhpPath { text })
+            setting(mut v, k, "Notifications for errors", "When the active project logs one and Nexus isn't in front.") { mut v =>
+                toggle(mut v, k, "notify-errors", "Notifications for errors", s.settings.notify_errors, .NotifyErrors)
+            }
+            rule(mut v, k, "between")
+            section(mut v, k, "Mail")
+            let pin = s.settings.mail_pin ?? ""
+            let servers = s.mail.servers()
+            let pinned = if servers.find(|one| one.key() == pin) is .Some(one) { one.kind.label() } else if pin.is_empty() { "Automatic" } else { "Not running" }
+            setting(mut v, k, "Server", "Which one to read when several are running.") { mut v =>
+                button(mut v, k, "mail-server", "$pinned ▾", .Quiet, .Open { popup: .Servers })
+            }
+            if s.popup is .Some(.Servers) {
+                options(mut v, k, "servers") { mut v =>
+                    menu_item(mut v, k, "automatic", "Automatic", false, pin.is_empty(), .Server { key: "" })
+                    for one in servers { menu_item(mut v, k, one.key(), "${one.kind.label()} · ${one.url}", false, one.key() == pin, .Server { key: one.key() }) }
+                }
+            }
+            field(mut v, k, "mail-url", "Another address", "Nexus finds smtp4dev, Mailpit and MailHog on their usual ports by itself.", "http://127.0.0.1:8025", s.form.mail_url, |move text| .MailUrl { text })
+            setting(mut v, k, "Notifications for mail", "When a message arrives and Nexus isn't in front.") { mut v =>
+                toggle(mut v, k, "notify-mail", "Notifications for mail", s.settings.notify_mail, .NotifyMail)
+            }
+            setting(mut v, k, "Nexus's own Mailpit", "For when no other mail server is running. Version ${nexus.mailpit.VERSION}.") { mut v =>
+                match s.form.mailpit {
+                    .Absent => button(mut v, k, "download-mailpit", "Download", .Quiet, .Download)
+                    .Installed => button(mut v, k, "remove-mailpit", "Remove", .Bare, .RemoveMailpit)
+                    _ => ui.kit.spinner(mut v, "busy", 16.0, k.muted)
+                }
+            }
+            if s.form.mailpit is .Installed {
+                let modes: Vec<nexus.store.MailpitMode> = [.Off, .Nexus, .Login]
+                choices(mut v, k, "mailpit-mode", ["Off", "While Nexus is open", "At login"], modes.find_index(|m| m == s.settings.mailpit_mode), |i| .Mode { mode: modes[i] })
+            }
+        }
+        v.row("footer", ui.Box { w: .Fill, justify: .End }) { mut v =>
+            button(mut v, k, "done", "Done", .Strong, .Close)
+        }
+    }
+}
+
+@inline
+priv fn options(mut v: ui.View<Msg>, k: Look, key: str, body: |mut ui.View<Msg>| -> ()) {
+    let style = v.style(ui.Style { bg: .Some(k.raised), border_w: 1.0, border: .Some(k.border), radius: 8.0, pad: ui.Insets.all(5.0) })
+    let list = v.open_col(key, ui.Box { w: .Fill, gap: 1.0, style })
+    body(mut v)
+    v.end(move list)
+}
+
+priv fn toggle(mut v: ui.View<Msg>, k: Look, key: str, label: str, on: bool, move msg: Msg) {
+    let style = ui.Style { bg: .Some(if on { k.accent } else { k.selected }), hover_bg: .Some(if on { k.accent } else { k.border }), corners: .Capsule }
+    press(mut v, key, label, px(34.0), px(20.0), style, if on { ui.CHECKED | ui.SELECTABLE } else { ui.SELECTABLE }, move msg) { mut v =>
+        let knob = v.style(ui.Style { bg: .Some(ui.Color.srgb(255u8, 255u8, 255u8, 1.0)), corners: .Circle })
+        v.row("track", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: if on { .End } else { .Start }, pad: ui.Insets { left: 3.0, top: 0.0, right: 3.0, bottom: 0.0 } }) { mut v =>
+            v.rect("knob", ui.Box { w: px(14.0), h: px(14.0), style: knob })
+        }
+    }
+}
+
+fn history_dialog(mut v: ui.View<Msg>, k: Look, s: App, h: f32) {
+    let tall = if h - 190.0 > 420.0 { 420.0 } else { h - 190.0 }
+    modal(mut v, k, "history-dialog", "Run history", 640.0) { mut v =>
+        if s.history.is_empty() && s.history_loaded {
+            v.col("none", ui.Box { w: .Fill, h: px(220.0) }) { mut v =>
+                blank(mut v, k, .Clock, "No runs yet", "The last 100 runs of each project are kept here.") { mut _v => }
+            }
+        } else {
+            v.scroll("history-list", ui.Box { w: .Fill, h: px(tall), gap: 2.0 }) { mut v =>
+                for run in s.history { run_row(mut v, k, run) }
+            }
+        }
+        v.row("footer", ui.Box { w: .Fill, gap: 8.0 }) { mut v =>
+            if !s.history.is_empty() { button(mut v, k, "clear-history", "Clear history", .Bare, .ClearHistory) }
+            v.space()
+            button(mut v, k, "close-history", "Close", .Quiet, .Close)
+        }
+    }
+}
+
+priv fn run_row(mut v: ui.View<Msg>, k: Look, run: Past) {
+    let line = preview(run.code)
+    v.row("run-${run.id}", ui.Box { w: .Fill, gap: 4.0, align: .Center }) { mut v =>
+        let style = ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(k.hover), radius: 6.0 }
+        press(mut v, "reuse", "Put this in the editor: $line", .Fill, px(34.0), style, 0, .Reuse { id: run.id }) { mut v =>
+            v.row("cells", ui.Box { w: .Fill, h: .Fill, gap: 10.0, align: .Center, pad: ui.Insets { left: 8.0, top: 0.0, right: 8.0, bottom: 0.0 } }) { mut v =>
+                v.row("state", ui.Box { w: px(56.0) }) { mut v =>
+                    if run.ok { badge(mut v, "badge", "OK", k.success) } else { badge(mut v, "badge", "Failed", k.danger) }
+                }
+                let text = mono(mut v, SMALL_PT, k.text)
+                v.text_box("code", line, .Fill, px(18.0), text)
+                v.decorative()
+                muted(mut v, k, "ms", "${run.ms} ms")
+                muted(mut v, k, "when", run.when)
+            }
+        }
+        icon_button(mut v, k, "copy-run", "Copy the code", .Copy, .Copy { text: run.code.clone() })
+    }
+}

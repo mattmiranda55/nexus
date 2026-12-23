@@ -7,7 +7,14 @@ pub fn main() -> u8 {
         let machine = nexus.Machine.detect()
         // Local mail servers have no certificate, and private addresses...
         provide { http.ClientFetch(.{ allow_http: true, allow_private_ips: true }) } {
-            nexus.console.run(nexus.console.parse(args), machine, std.sys.Fs.resolve(".") ?? ".")
+            let command = nexus.console.parse(args)
+            if command is .Window {
+                provide { std.tasks.PoolTasks, ui.WindowHost, ui.desktop.DesktopSys } {
+                    provide { ui.desktop.Host.Live } { open(machine) }
+                }
+            } else {
+                nexus.console.run(command, machine, std.sys.Fs.resolve(".") ?? ".")
+            }
         }
     }
 }

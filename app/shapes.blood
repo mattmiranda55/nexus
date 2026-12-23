@@ -1,0 +1,62 @@
+/// The shapes of the queries a run made, and the ones that repeat.
+namespace nexus.app
+
+/// A shape that runs more often than this is probably an N+1.
+const REPEATS: u64 = 3
+
+@derive(Eq, Show)
+struct Suspect { shape: str, count: u64 }
+
+/// The query without its literals, so that ones differing only by an id look the same.
+fn shape(sql: str) -> str {
+    let out = ""
+    let n = sql.len()
+    let at: u64 = 0
+    while at < n {
+        let b = sql.byte(at)
+        let word_before = at > 0 && nexus.is_word(sql.byte(at - 1))
+        if b == '\'' {
+            at = (sql.find_from("'", at + 1) ?? (n - 1)) + 1
+            out.push("?")
+        } else if b == '$' && at + 1 < n && nexus.is_digit(sql.byte(at + 1)) {
+            at += 1
+            while at < n && nexus.is_digit(sql.byte(at)) { at += 1 }
+            out.push("?")
+        } else if nexus.is_digit(b) && !word_before {
+            let from = at
+            while at < n && nexus.is_digit(sql.byte(at)) { at += 1 }
+            if at < n && nexus.is_word(sql.byte(at)) { out.push(nexus.cut(sql, from, at)) } else { out.push("?") }
+        } else if b == ' ' || b == '\n' || b == '\t' || b == '\r' {
+            if !out.is_empty() && !out.ends_with(" ") { out.push(" ") }
+            at += 1
+        } else {
+            out.push_byte(b)
+            at += 1
+        }
+    }
+    out.trim().clone()
+}
+
+/// How often each query's shape ran.
+fn repeats(queries: Vec<nexus.tinker.Query>) -> Vec<u64> {
+    let shapes: Vec<str> = [shape(q.sql) for q in queries]
+    [shapes.count(|other| other == one) for one in shapes]
+}
+
+/// The shapes that repeat too often, the worst first.
+fn suspects(queries: Vec<nexus.tinker.Query>) -> Vec<Suspect> {
+    let found: Vec<Suspect> = []
+    for q in queries {
+        let name = shape(q.sql)
+        if found.find_index(|s| s.shape == name) is .Some(i) { found[i].count += 1 } else { found.push(Suspect { shape: name, count: 1 }) }
+    }
+    found.retain(|s| s.count > REPEATS)
+    let out: Vec<Suspect> = []
+    while !found.is_empty() {
+        let worst: u64 = 0
+        for i in 1..found.len() { if found[i].count > found[worst].count { worst = i } }
+        let .Some(taken) = (try found.remove(worst)).ok() else { break }
+        out.push(taken)
+    }
+    out
+}

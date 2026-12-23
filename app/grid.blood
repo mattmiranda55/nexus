@@ -1,0 +1,167 @@
+/// Rows of records, to filter, sort and export.
+namespace nexus.app
+
+@derive(Copy, Eq, Show)
+struct Sort { column: u64, down: bool }
+
+struct Grid {
+    columns: Vec<str> = [],
+    rows: Vec<Vec<nexus.tinker.Cell>> = [],
+    /// How many rows the value had. The table may hold fewer.
+    count: u64 = 0,
+    /// The rows on screen, in order.
+    order: Vec<u64> = [],
+    filter: str = "",
+    sort: Option<Sort> = .None,
+    top: f32 = 0.0,
+    /// The first column on screen.
+    left: u64 = 0,
+}
+
+fn Grid.new(t: nexus.tinker.Table) -> Grid {
+    Grid { columns: t.columns.clone(), rows: t.rows.clone(), count: t.count, order: [i for i in 0..t.rows.len()] }
+}
+
+fn Grid.arrange(mut g: Grid) {
+    let needle = g.filter.trim().clone()
+    let order: Vec<u64> = []
+    for i in 0..g.rows.len() {
+        if needle.is_empty() || g.rows[i].any(|cell| nexus.has(cell.text, needle)) { order.push(i) }
+    }
+    if g.sort is .Some(by) { order = sorted(order, g.rows, by) }
+    g.order = order
+    g.top = 0.0
+}
+
+/// A merge sort, so rows that are equal keep their order.
+priv fn sorted(order: Vec<u64>, rows: Vec<Vec<nexus.tinker.Cell>>, by: Sort) -> Vec<u64> {
+    let from = order.clone()
+    let width: u64 = 1
+    while width < from.len() {
+        let to: Vec<u64> = Vec.with_capacity(from.len())
+        let start: u64 = 0
+        while start < from.len() {
+            let mid = if start + width < from.len() { start + width } else { from.len() }
+            let end = if mid + width < from.len() { mid + width } else { from.len() }
+            let a = start
+            let b = mid
+            while a < mid || b < end {
+                let left = b >= end || (a < mid && compare(rows[from[a]][by.column], rows[from[b]][by.column], by.down) <= 0)
+                if left { to.push(from[a]); a += 1 } else { to.push(from[b]); b += 1 }
+            }
+            start = end
+        }
+        from = to
+        width *= 2
+    }
+    from
+}
+
+/// Below zero when `a` goes first. Nulls go last whichever way the column is sorted.
+priv fn compare(a: nexus.tinker.Cell, b: nexus.tinker.Cell, down: bool) -> i64 {
+    if a.kind is .Null || b.kind is .Null {
+        return if a.kind == b.kind { 0 } else if a.kind is .Null { 1 } else { -1 }
+    }
+    let order: i64 = 0
+    if a.kind is .Number && b.kind is .Number {
+        let x = std.num.parse_f64(a.text) ?? 0.0
+        let y = std.num.parse_f64(b.text) ?? 0.0
+        order = if x < y { -1 } else if x > y { 1 } else { 0 }
+    } else {
+        order = natural(a.text.lower(), b.text.lower())
+    }
+    if down { -order } else { order }
+}
+
+/// Numbers inside text compare as numbers, so "item 9" comes before "item 10".
+fn natural(a: str, b: str) -> i64 {
+    let i: u64 = 0
+    let j: u64 = 0
+    while i < a.len() && j < b.len() {
+        if nexus.is_digit(a.byte(i)) && nexus.is_digit(b.byte(j)) {
+            while i < a.len() && a.byte(i) == '0' { i += 1 }
+            while j < b.len() && b.byte(j) == '0' { j += 1 }
+            let x = i
+            let y = j
+            while x < a.len() && nexus.is_digit(a.byte(x)) { x += 1 }
+            while y < b.len() && nexus.is_digit(b.byte(y)) { y += 1 }
+            if x - i != y - j { return if x - i < y - j { -1 } else { 1 } }
+            while i < x {
+                if a.byte(i) != b.byte(j) { return if a.byte(i) < b.byte(j) { -1 } else { 1 } }
+                i += 1
+                j += 1
+            }
+        } else {
+            if a.byte(i) != b.byte(j) { return if a.byte(i) < b.byte(j) { -1 } else { 1 } }
+            i += 1
+            j += 1
+        }
+    }
+    let rest_a = a.len() - i
+    let rest_b = b.len() - j
+    if rest_a == rest_b { 0 } else if rest_a < rest_b { -1 } else { 1 }
+}
+
+fn Grid.csv(g: Grid) -> str {
+    let out = ""
+    for i in 0..g.columns.len() {
+        if i > 0 { out.push(",") }
+        out.push(csv_cell(g.columns[i]))
+    }
+    out.push("\r\n")
+    for row in g.order {
+        for i in 0..g.rows[row].len() {
+            if i > 0 { out.push(",") }
+            out.push(csv_cell(g.rows[row][i].text))
+        }
+        out.push("\r\n")
+    }
+    out
+}
+
+fn csv_cell(text: str) -> str {
+    if text.contains(",") || text.contains("\"") || text.contains("\n") || text.contains("\r") {
+        "\"${text.replace("\"", "\"\"")}\""
+    } else { text.clone() }
+}
+
+fn Grid.json(g: Grid) -> str {
+    let out = "["
+    for i in 0..g.order.len() {
+        out.push(if i > 0 { ",\n  {" } else { "\n  {" })
+        let row = g.order[i]
+        for j in 0..g.columns.len() {
+            if j > 0 { out.push(",") }
+            let cell = g.rows[row][j]
+            out.push("\n    ${std.json.encode(g.columns[j])}: ")
+            match cell.kind {
+                .Null => out.push("null")
+                .Bool | .Number => out.push(cell.text)
+                _ => out.push(std.json.encode(cell.text))
+            }
+        }
+        out.push("\n  }")
+    }
+    out.push(if g.order.is_empty() { "]" } else { "\n]" })
+    out
+}
+
+/// How many rows there are, and how many of them are shown.
+fn Grid.tally(g: Grid) -> str {
+    let shown = g.order.len()
+    if shown < g.rows.len() { return "$shown of ${g.rows.len()} rows" }
+    if shown < g.count { return "The first $shown of ${g.count} rows" }
+    nexus.count(shown, "row", "rows")
+}
+
+/// Wide enough, in characters, for the header and most of the first rows' values.
+fn Grid.width(g: Grid, column: u64) -> u64 {
+    let widest = g.columns[column].char_count() + 3
+    for i in 0..g.rows.len() {
+        if i >= 30 { break }
+        let n = g.rows[i][column].text.char_count()
+        let most = if n > 40 { 40 } else { n }
+        if most > widest { widest = most }
+    }
+    if widest < 6 { 6 } else { widest }
+}

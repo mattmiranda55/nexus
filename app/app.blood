@@ -1,0 +1,539 @@
+/// Everything on screen, and what each action does to it.
+///
+/// `App` never waits and never touches the system: what has to be done goes into `jobs`, for the
+/// worker threads, or into `asks`, for the window's own thread, and comes back through `got`.
+namespace nexus.app
+
+/// How long after the last keystroke code and settings are saved.
+priv const SAVE_AFTER: u64 = 600000000
+priv const NOTICE_FOR: u64 = 6000000000
+/// How often to look for mail servers that started or stopped.
+priv const LOOK_AGAIN: u64 = 10000000000
+
+@derive(Copy, Eq, Show)
+enum Place { Project, Mail }
+
+@derive(Copy, Eq, Show)
+enum Tab { Tinker, Logs }
+
+@derive(Eq, Show)
+enum Dialog {
+    Settings,
+    History,
+    RemoveProject { id: i64 },
+    EmptyLog { path: str },
+    DeleteMail,
+    /// Where the system has no file dialog: a path is typed instead.
+    AddProject,
+    SaveFile { name: str },
+}
+
+/// The menu or list that's open. Only one can be.
+@derive(Copy, Eq, Show)
+enum Popup { Project { id: i64 }, Sender, Connections, Editors, Servers }
+
+/// Something that scrolls.
+@derive(Copy, Eq, Show)
+enum Pane { Code, Result, Logs, Mail, Message }
+
+enum Msg {
+    Go { place: Place }
+    Show { tab: Tab }
+    Sidebar
+    Beside
+    Project { id: i64 }
+    Open { popup: Popup }
+    Ask { dialog: Dialog }
+    Close
+    Confirm
+    PickProject
+    Path { text: str }
+    UsePath
+    CopyPath { id: i64 }
+    Reveal { id: i64 }
+    Copy { text: str }
+    Roll { pane: Pane, top: f32, left: u64 }
+    Split { pane: Pane, share: f32 }
+    Forget { notice: u64 }
+
+    Type { text: str }
+    Edit { edit: Edit }
+    Move { motion: Motion, extend: bool }
+    Point { line: u64, col: u64, clicks: u64, extend: bool }
+    Release
+    Focused { on: bool }
+    Run
+    Stop
+    View { view: View }
+    CopyRaw
+    Filter { text: str }
+    Sort { column: u64 }
+    Columns { left: u64 }
+    Export { json: bool }
+    Unfold { path: str }
+    RunLogs
+
+    LogSearch { text: str }
+    Level { level: nexus.logs.Level }
+    AllTimes
+    ClearView
+    ClearFilters
+    Expand { id: u64 }
+    Latest
+    DailyLog
+    OpenFrame { file: str, line: u64 }
+
+    MailSearch { text: str }
+    From { sender: Sender }
+    Message { id: str }
+    Body { body: Body }
+    Browser
+    Attachment { index: u64 }
+    Link { url: str }
+    Connect { id: i64 }
+
+    Theme { theme: nexus.store.Theme }
+    Editor { name: str }
+    PhpPath { text: str }
+    MailUrl { text: str }
+    NotifyErrors
+    NotifyMail
+    Server { key: str }
+    Download
+    Mode { mode: nexus.store.MailpitMode }
+    RemoveMailpit
+
+    Reuse { id: i64 }
+    ClearHistory
+    /// Changes nothing. It lets the window give the editor the keyboard.
+    Settle
+}
+
+@derive(Copy, Eq, Show)
+enum Edit { NewLine, Erase, Delete, EraseWord, DeleteWord, Indent, Outdent, SelectAll, Undo, Redo, Copy, Cut, Paste }
+
+/// Work for another thread. Its answer comes back as a `Reply`.
+enum Job {
+    Activate { id: Option<i64> }
+    AddProject { path: str }
+    RemoveProject { id: i64 }
+    SaveCode { id: i64, code: str }
+    SaveSettings { settings: nexus.store.Settings, look: bool }
+    Record { id: i64, code: str, ms: u64 }
+    History { id: i64 }
+    ClearHistory { id: i64 }
+    Run { serial: u64, project: nexus.store.Project, code: str, php_path: Option<str> }
+    FindMail
+    ListMail { server: nexus.mail.Server }
+    OpenMail { server: nexus.mail.Server, id: str }
+    DeleteMail { server: nexus.mail.Server }
+    CheckWiring { projects: Vec<nexus.store.Project>, server: Option<nexus.mail.Server> }
+    Connect { project: nexus.store.Project, server: nexus.mail.Server }
+    Pin { key: Option<str> }
+    EmptyLog { path: str }
+    DailyLog { path: str }
+    CheckMailpit
+    Download
+    Mode { mode: nexus.store.MailpitMode }
+    RemoveMailpit
+    Write { path: str, bytes: Vec<u8> }
+    /// Writes the message as a page and opens it in the browser.
+    Page { html: str }
+    OpenFile { editor: str, file: str, line: u64 }
+    OpenUrl { url: str }
+    OpenFolder { path: str }
+}
+
+/// What a job, or something Nexus follows, had to say.
+enum Reply {
+    Projects { projects: Vec<nexus.store.Project>, open: Option<i64> }
+    Saved { id: i64, code: str }
+    Runs { id: i64, runs: Vec<Past> }
+    Stage { serial: u64, line: str }
+    Ran { serial: u64, outcome: nexus.tinker.Outcome }
+    Log { serial: u64, updates: Vec<nexus.logs.Update> }
+    Found { found: nexus.mail.Found }
+    MailChanged
+    Inbox { server: str, messages: Vec<Listed> }
+    Mail { id: str, message: nexus.mail.Message, markdown: str, when: str }
+    Wiring { links: Vec<Link> }
+    Mailpit { state: Mailpit }
+    MailpitMode { mode: nexus.store.MailpitMode }
+    Told { title: str, text: str }
+    Failed { title: str, text: str }
+    LookForMail
+}
+
+/// What only the window's own thread can do.
+enum Ask {
+    PickProject
+    PickFile { name: str }
+    Copy { text: str }
+    Paste
+    Url { url: str }
+    Reveal { path: str }
+    Notify { id: str, title: str, body: str }
+}
+
+struct Notice { id: u64, failed: bool, title: str, text: str, until: u64 }
+
+struct App {
+    settings: nexus.store.Settings = nexus.store.Settings {},
+    projects: Vec<nexus.store.Project> = [],
+    home: str = "",
+    mac: bool = false,
+    place: Place = .Project,
+    tab: Tab = .Tinker,
+    sidebar: bool = true,
+    popup: Option<Popup> = .None,
+    dialog: Option<Dialog> = .None,
+    /// The path being typed in a dialog, and what's saved there.
+    path: str = "",
+    saving: Vec<u8> = [],
+    /// Each project keeps its code and its last result while Nexus is open.
+    tinkers: Vec<Tinker> = [],
+    logs: Logs = Logs {},
+    mail: Inbox = Inbox {},
+    history: Vec<Past> = [],
+    history_loaded: bool = false,
+    form: Form = Form {},
+    notices: Vec<Notice> = [],
+    /// Whether the window is in front.
+    focused: bool = true,
+    /// The window's size, and how wide a letter of code is.
+    width: f32 = 1180.0,
+    height: f32 = 760.0,
+    char_w: f32 = 7.8,
+    now: u64 = 0,
+    serial: u64 = 0,
+    save_settings_at: Option<u64> = .None,
+    look_at: Option<u64> = .None,
+    /// Set when the editor should take the keyboard.
+    focus_code: bool = false,
+    jobs: Vec<Job> = [],
+    asks: Vec<Ask> = [],
+}
+
+/// Opens with what the database had.
+fn App.open(settings: nexus.store.Settings, projects: Vec<nexus.store.Project>, home: str, now: u64) -> App {
+    let s = App { settings: settings.clone(), projects: projects.clone(), home: home.clone(), mac: std.os.target() is .MacOs, now }
+    s.form = Form.of(settings)
+    s.open_project()
+    s.jobs.push(.FindMail)
+    s.jobs.push(.CheckMailpit)
+    s
+}
+
+fn App.next_serial(mut s: App) -> u64 { s.serial += 1; s.serial }
+
+fn App.project(s: App, id: i64) -> Option<nexus.store.Project> {
+    for p in s.projects { if p.id == id { return .Some(p.clone()) } }
+    .None
+}
+
+/// The project that Tinker and Logs are about.
+fn App.active(s: App) -> Option<nexus.store.Project> { s.project(s.settings.active_project_id?) }
+
+fn App.fail_with(mut s: App, title: str, text: str) { s.notice(true, title, text) }
+
+fn App.notice(mut s: App, failed: bool, title: str, text: str) {
+    // The same failure on every retry shouldn't pile up...
+    s.notices.retain(|n| n.title != title || n.text != text)
+    let id = s.next_serial()
+    s.notices.push(Notice { id, failed, title: title.clone(), text: text.clone(), until: s.now + NOTICE_FOR })
+}
+
+/// Loads the active project's code and follows its log.
+fn App.open_project(mut s: App) {
+    if s.active() is .Some(p) {
+        if !s.tinkers.any(|t| t.project == p.id) { s.tinkers.push(Tinker.new(p)) }
+        s.focus_code = true
+    }
+    s.logs = Logs { serial: s.next_serial() }
+}
+
+fn App.select(mut s: App, id: i64) {
+    s.place = .Project
+    if s.settings.active_project_id == .Some(id) || s.project(id) is .None { return }
+    s.settings.active_project_id = .Some(id)
+    s.jobs.push(.Activate { id: .Some(id) })
+    s.open_project()
+}
+
+fn App.close(mut s: App) {
+    s.popup = .None
+    s.dialog = .None
+    s.saving = []
+}
+
+fn App.on(mut s: App, move msg: Msg) {
+    let popup = s.popup
+    match move msg {
+        .Go { place } => { s.place = place; s.popup = .None }
+        .Show { tab } => { s.place = .Project; s.tab = tab; s.popup = .None }
+        .Sidebar => s.sidebar = !s.sidebar
+        .Beside => {
+            s.settings.side_by_side = !s.settings.side_by_side
+            s.store_settings()
+        }
+        .Project { id } => { s.popup = .None; s.select(id) }
+        .Open { popup: wanted } => {
+            s.popup = if popup == .Some(wanted) { .None } else { .Some(wanted) }
+            if wanted is .Connections { s.check_wiring() }
+        }
+        .Ask { dialog } => {
+            s.close()
+            if dialog is .Settings { s.open_settings() }
+            if dialog is .History { s.open_history() }
+            s.dialog = .Some(dialog)
+        }
+        .Close => if popup is .Some(_) { s.popup = .None } else { s.close() }
+        .Confirm => s.confirm()
+        .PickProject => { s.popup = .None; s.asks.push(.PickProject) }
+        .Path { text } => s.path = text
+        .UsePath => s.use_path()
+        .CopyPath { id } => { s.popup = .None; if s.project(id) is .Some(p) { s.asks.push(.Copy { text: p.path }) } }
+        .Reveal { id } => { s.popup = .None; if s.project(id) is .Some(p) { s.asks.push(.Reveal { path: p.path }) } }
+        .Copy { text } => s.asks.push(.Copy { text })
+        .Roll { pane, top, left } => s.roll(pane, top, left)
+        .Split { pane, share } => {
+            let kept = if share < 0.2 { 0.2 } else if share > 0.8 { 0.8 } else { share }
+            if pane is .Mail { s.mail.share = kept } else if s.at() is .Some(i) { s.tinkers[i].share = kept }
+        }
+        .Forget { notice } => s.notices.retain(|n| n.id != notice)
+
+        .Type { text } => { s.edit_code(|mut c| c.type_text(text)); s.code_changed() }
+        .Edit { edit } => s.edit(edit)
+        .Move { motion, extend } => s.edit_code(|mut c| c.go(motion, extend, 20))
+        .Point { line, col, clicks, extend } => {
+            s.popup = .None
+            if s.at() is .Some(i) {
+                s.tinkers[i].code.point(line, col, clicks, extend)
+                s.tinkers[i].dragging = clicks < 2
+            }
+        }
+        .Release => if s.at() is .Some(i) { s.tinkers[i].dragging = false }
+        .Focused { on } => if s.at() is .Some(i) { s.tinkers[i].focused = on }
+        .Run => s.run()
+        .Stop => s.stop()
+        .View { view } => {
+            if s.at() is .Some(i) { s.tinkers[i].preferred = .Some(view) }
+            s.change_result(|mut r| { r.view = view; r.top = 0.0 })
+        }
+        .CopyRaw => if s.at() is .Some(i) && s.tinkers[i].result is .Some(r) { s.asks.push(.Copy { text: r.raw.clone() }) }
+        .Filter { text } => s.change_grid(|mut g| { g.filter = text.clone(); g.arrange() })
+        .Sort { column } => s.change_grid(|mut g| {
+            // Up, then down, then as it came...
+            g.sort = match g.sort {
+                .Some(by) => if by.column != column { .Some(Sort { column, down: false }) } else if by.down { .None } else { .Some(Sort { column, down: true }) }
+                .None => .Some(Sort { column, down: false })
+            }
+            g.arrange()
+        })
+        .Columns { left } => s.change_grid(|mut g| g.left = left)
+        .Export { json } => s.export(json)
+        .Unfold { path } => s.change_result(|mut r| r.unfold(path))
+        .RunLogs => s.show_run_logs()
+
+        .LogSearch { text } => { s.logs.search = text; s.logs.refresh() }
+        .Level { level } => {
+            if s.logs.levels.contains(level) { s.logs.levels.retain(|l| l != level) } else { s.logs.levels.push(level) }
+            s.logs.refresh()
+        }
+        .AllTimes => { s.logs.window = .None; s.logs.refresh() }
+        .ClearView => { s.logs.entries.clear(); s.logs.refresh() }
+        .ClearFilters => { s.logs.show_all(); s.logs.refresh() }
+        .Expand { id } => {
+            if s.logs.expanded.contains(id) { s.logs.expanded.retain(|e| e != id) } else { s.logs.expanded.push(id) }
+            // Opening an entry would otherwise scroll past it, to the end of its stack trace...
+            s.logs.stick = false
+        }
+        .Latest => s.logs.stick = true
+        .DailyLog => if s.active() is .Some(p) { s.jobs.push(.DailyLog { path: p.path }) }
+        .OpenFrame { file, line } => s.jobs.push(.OpenFile { editor: s.settings.editor.clone(), file, line })
+
+        .MailSearch { text } => { s.mail.search = text; s.mail.refresh() }
+        .From { sender } => { s.popup = .None; s.mail.sender = sender; s.mail.refresh() }
+        .Message { id } => s.open_message(id)
+        .Body { body } => { s.mail.body = body; s.mail.message_top = 0.0 }
+        .Browser => if s.mail.opened is .Some(o) && o.message is .Some(m) && nexus.mail.browser_page(m) is .Some(html) { s.jobs.push(.Page { html }) }
+        .Attachment { index } => s.save_attachment(index)
+        .Link { url } => if nexus.mail.opens(url) { s.asks.push(.Url { url }) } else { s.fail_with("Nexus doesn't open links like this", url) }
+        .Connect { id } => if s.project(id) is .Some(project) && s.mail.server() is .Some(server) { s.jobs.push(.Connect { project, server }) }
+
+        .Theme { theme } => { s.settings.theme = theme; s.store_settings() }
+        .Editor { name } => { s.popup = .None; s.settings.editor = name; s.store_settings() }
+        .PhpPath { text } => { s.form.php_path = text; s.paths_changed() }
+        .MailUrl { text } => { s.form.mail_url = text; s.paths_changed() }
+        .NotifyErrors => { s.settings.notify_errors = !s.settings.notify_errors; s.store_settings() }
+        .NotifyMail => { s.settings.notify_mail = !s.settings.notify_mail; s.store_settings() }
+        .Server { key } => {
+            s.popup = .None
+            s.settings.mail_pin = if key.is_empty() { .None } else { .Some(key) }
+            s.jobs.push(.Pin { key: s.settings.mail_pin.clone() })
+        }
+        .Download => { s.form.mailpit = .Downloading; s.jobs.push(.Download) }
+        .Mode { mode } => { s.form.mailpit = .Busy; s.settings.mailpit_mode = .Off; s.jobs.push(.Mode { mode }) }
+        .RemoveMailpit => { s.form.mailpit = .Busy; s.settings.mailpit_mode = .Off; s.jobs.push(.RemoveMailpit) }
+
+        .Reuse { id } => s.reuse(id)
+        .ClearHistory => if s.settings.active_project_id is .Some(id) { s.history = []; s.jobs.push(.ClearHistory { id }) }
+        .Settle => {}
+    }
+}
+
+priv fn App.confirm(mut s: App) {
+    let .Some(dialog) = s.dialog.clone() else { return }
+    s.close()
+    match dialog {
+        .RemoveProject { id } => {
+            if s.tinkers.find_index(|t| t.project == id) is .Some(i) {
+                // Its code is going too, so nothing is saved after this...
+                s.tinkers[i].save_at = .None
+                s.tinkers[i].running = .None
+            }
+            s.jobs.push(.RemoveProject { id })
+        }
+        .EmptyLog { path } => s.jobs.push(.EmptyLog { path })
+        .DeleteMail => if s.mail.server() is .Some(server) {
+            s.mail.opened = .None
+            s.jobs.push(.DeleteMail { server })
+        }
+        _ => {}
+    }
+}
+
+/// Uses the path typed where the system had no dialog for it.
+priv fn App.use_path(mut s: App) {
+    let path = s.path.trim().clone()
+    if path.is_empty() { return }
+    let saves = s.dialog is .Some(.SaveFile { .. })
+    let bytes = s.saving.clone()
+    s.close()
+    if saves { s.jobs.push(.Write { path, bytes }) } else { s.jobs.push(.AddProject { path }) }
+}
+
+/// The answer to `Ask.PickProject` and `Ask.PickFile`.
+fn App.picked(mut s: App, path: Option<str>) {
+    let saves = !s.saving.is_empty()
+    let bytes = s.saving.clone()
+    s.saving = []
+    let .Some(chosen) = path else { return }
+    if saves { s.jobs.push(.Write { path: chosen.clone(), bytes }) } else { s.jobs.push(.AddProject { path: chosen.clone() }) }
+}
+
+/// The system has no dialogs, so the path is typed in one of Nexus's own.
+fn App.type_path(mut s: App, name: Option<str>) {
+    let bytes = s.saving.clone()
+    s.close()
+    s.saving = bytes
+    s.path = match name { .Some(n) => nexus.join(s.home, n), .None => "" }
+    s.dialog = match name { .Some(n) => .Some(.SaveFile { name: n.clone() }), .None => .Some(.AddProject) }
+}
+
+/// Asks where to save a file, and writes it there.
+fn App.save_as(mut s: App, name: str, bytes: Vec<u8>) {
+    s.saving = bytes.clone()
+    s.asks.push(.PickFile { name: name.clone() })
+}
+
+fn App.store_settings(mut s: App) {
+    s.save_settings_at = .None
+    s.jobs.push(.SaveSettings { settings: s.settings.clone(), look: false })
+}
+
+priv fn App.roll(mut s: App, pane: Pane, top: f32, left: u64) {
+    match pane {
+        .Code => if s.at() is .Some(i) { s.tinkers[i].code.top = top; s.tinkers[i].code.left = left }
+        .Result => s.change_result(|mut r| {
+            if !(r.view is .Table) { r.top = top; return }
+            let .Some(g) = r.table.take() else { return }
+            g.top = top
+            r.table = .Some(g)
+        })
+        .Logs => { s.logs.top = top; s.logs.stick = left == 1 }
+        .Mail => s.mail.top = top
+        .Message => s.mail.message_top = top
+    }
+}
+
+/// What's due by now: saves that waited for typing to stop, old notices, another look for mail.
+fn App.tick(mut s: App, now: u64) {
+    s.now = now
+    s.notices.retain(|n| n.until > now)
+    for i in 0..s.tinkers.len() {
+        if s.tinkers[i].save_at is .Some(due) && due <= now { s.save_code(i) }
+    }
+    if s.save_settings_at is .Some(due) && due <= now {
+        s.save_settings_at = .None
+        s.jobs.push(.SaveSettings { settings: s.settings.clone(), look: true })
+    }
+    if s.look_at is .Some(due) && due <= now { s.look_at = .None; s.jobs.push(.FindMail) }
+}
+
+/// The window is closing: saves what's still unsaved.
+fn App.finish(mut s: App) {
+    for i in 0..s.tinkers.len() { if s.tinkers[i].save_at is .Some(_) { s.save_code(i) } }
+    if s.save_settings_at is .Some(_) { s.store_settings() }
+}
+
+/// Takes in what another thread had to say.
+fn App.got(mut s: App, move reply: Reply) {
+    match move reply {
+        .Projects { projects, open } => s.got_projects(projects, open)
+        .Saved { id, code } => if s.tinkers.find_index(|t| t.project == id) is .Some(i) { s.tinkers[i].saved = code }
+        .Runs { id, runs } => if s.settings.active_project_id == .Some(id) { s.history = runs; s.history_loaded = true }
+        .Stage { serial, line } => for i in 0..s.tinkers.len() {
+            let .Some(r) = s.tinkers[i].running.take() else { continue }
+            if r.serial == serial { r.stage = line.clone() }
+            s.tinkers[i].running = .Some(r)
+        }
+        .Ran { serial, outcome } => s.ran(serial, outcome)
+        .Log { serial, updates } => if serial == s.logs.serial { for u in updates { s.log_changed(u) } }
+        .Found { found } => s.found_mail(found)
+        .MailChanged => if s.mail.server() is .Some(server) { s.jobs.push(.ListMail { server }) }
+        .Inbox { server, messages } => if s.mail.server() is .Some(now) && now.key() == server { s.announce(s.mail.receive(messages)) }
+        .Mail { id, message, markdown, when } => s.got_message(id, message, markdown, when)
+        .Wiring { links } => { s.mail.links = links; s.mail.refresh() }
+        .Mailpit { state } => s.form.mailpit = state
+        .MailpitMode { mode } => s.settings.mailpit_mode = mode
+        .Told { title, text } => s.notice(false, title, text)
+        .Failed { title, text } => {
+            if title == OPEN_FAILED { s.mail.opened = .None }
+            s.fail_with(title, text)
+        }
+        .LookForMail => { s.look_at = .None; s.jobs.push(.FindMail) }
+    }
+}
+
+priv fn App.got_projects(mut s: App, projects: Vec<nexus.store.Project>, open: Option<i64>) {
+    s.projects = projects.clone()
+    s.tinkers.retain(|t| projects.any(|p| p.id == t.project))
+    if open is .Some(id) {
+        s.place = .Project
+        s.settings.active_project_id = .Some(id)
+        s.open_project()
+    } else if s.active() is .None {
+        s.settings.active_project_id = .None
+        if s.projects.is_empty() { s.open_project() } else { s.select(s.projects[0].id) }
+    }
+    s.check_wiring()
+}
+
+/// Posts a notification, unless the window is in front and shows the same thing itself.
+fn App.post(mut s: App, id: str, title: str, body: str) {
+    if !s.focused { s.asks.push(.Notify { id: id.clone(), title: title.clone(), body: body.clone() }) }
+}
+
+/// Opens what a notification was about.
+fn App.clicked(mut s: App, id: str) {
+    if (try id.strip_prefix("mail-")).ok() is .Some(message) {
+        s.place = .Mail
+        s.open_message(message.clone())
+    } else if id == "mail" {
+        s.place = .Mail
+    } else if (try id.strip_prefix("log-")).ok() is .Some(project) && (try std.text.parse_i64(project)).ok() is .Some(number) {
+        s.select(number)
+        s.tab = .Logs
+    }
+}

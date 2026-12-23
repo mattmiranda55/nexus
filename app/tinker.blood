@@ -1,0 +1,288 @@
+/// Running the code in the editor, and what comes back.
+namespace nexus.app
+
+@derive(Copy, Eq, Show)
+enum View { Table, Tree, Sql, Raw }
+
+@derive(Copy, Eq, Show)
+enum State { Finished, Failed, Stopped }
+
+struct Running { serial: u64, code: str, stage: str, started: u64 }
+
+/// What Tinker has open for one project.
+struct Tinker {
+    project: i64,
+    language: nexus.store.Language,
+    code: Code,
+    /// The code as the database has it.
+    saved: str,
+    save_at: Option<u64> = .None,
+    dragging: bool = false,
+    /// Whether keys go to the editor.
+    focused: bool = false,
+    running: Option<Running> = .None,
+    result: Option<Shown> = .None,
+    /// The view the user last picked, for results that have it.
+    preferred: Option<View> = .None,
+    /// How much of the pane the editor takes.
+    share: f32 = 0.42,
+}
+
+/// An outcome, laid out for the views.
+struct Shown {
+    state: State,
+    raw: str,
+    type_name: str = "",
+    timing: str,
+    table: Option<Grid> = .None,
+    root: Option<nexus.tinker.Node> = .None,
+    /// The paths in the tree that are open, and the one whose whole text is shown.
+    open: Vec<str> = ["0"],
+    picked: str = "",
+    queries: Vec<nexus.tinker.Query> = [],
+    repeats: Vec<u64> = [],
+    suspects: Vec<Suspect> = [],
+    logged: u64 = 0,
+    window: Option<nexus.logs.TimeWindow> = .None,
+    view: View = .Raw,
+    top: f32 = 0.0,
+}
+
+fn Tinker.new(p: nexus.store.Project) -> Tinker {
+    let text = p.scratch.clone() ?? nexus.tinker.starter(p.language)
+    let indent = if p.language is .Go { "\t" } else { "    " }
+    Tinker { project: p.id, language: p.language, code: Code.new(text, indent), saved: text }
+}
+
+/// Where the active project's tinker is.
+fn App.at(s: App) -> Option<u64> {
+    let id = s.settings.active_project_id?
+    s.tinkers.find_index(|t| t.project == id)
+}
+
+fn App.edit_code(mut s: App, change: |mut Code| -> ()) {
+    let .Some(i) = s.at() else { return }
+    change(mut s.tinkers[i].code)
+    let (_, w, h) = s.main_area(s.width, s.height)
+    let room = panes(s.tinkers[i].share, s.settings.side_by_side, w, h)
+    s.tinkers[i].code.reveal((room.code_h / LINE_H).to_u64(), ((room.code_w - GUTTER) / s.char_w).to_u64())
+}
+
+fn App.code_changed(mut s: App) {
+    let .Some(i) = s.at() else { return }
+    s.tinkers[i].save_at = if s.tinkers[i].code.text == s.tinkers[i].saved { .None } else { .Some(s.now + SAVE_AFTER) }
+}
+
+fn App.save_code(mut s: App, i: u64) {
+    s.tinkers[i].save_at = .None
+    s.jobs.push(.SaveCode { id: s.tinkers[i].project, code: s.tinkers[i].code.text.clone() })
+}
+
+fn App.edit(mut s: App, edit: Edit) {
+    let .Some(i) = s.at() else { return }
+    match edit {
+        .Copy | .Cut => {
+            let text = s.tinkers[i].code.selected()
+            if text.is_empty() { return }
+            s.asks.push(.Copy { text })
+            if edit is .Copy { return }
+            s.edit_code(|mut c| c.insert(""))
+        }
+        .Paste => { s.asks.push(.Paste); return }
+        .NewLine => s.edit_code(|mut c| c.new_line())
+        .Erase => s.edit_code(|mut c| c.erase(true, false))
+        .Delete => s.edit_code(|mut c| c.erase(false, false))
+        .EraseWord => s.edit_code(|mut c| c.erase(true, true))
+        .DeleteWord => s.edit_code(|mut c| c.erase(false, true))
+        .Indent => s.edit_code(|mut c| c.shift_lines(false))
+        .Outdent => s.edit_code(|mut c| c.shift_lines(true))
+        .SelectAll => { s.tinkers[i].code.select_all(); return }
+        .Undo => s.edit_code(|mut c| { let _ = c.undo() })
+        .Redo => s.edit_code(|mut c| { let _ = c.redo() })
+    }
+    s.code_changed()
+}
+
+/// The answer to `Ask.Paste`.
+fn App.pasted(mut s: App, text: str) {
+    s.edit_code(|mut c| c.insert(text))
+    s.code_changed()
+}
+
+/// The selection, or everything when nothing is selected.
+fn Tinker.to_run(t: Tinker) -> str {
+    let selected = t.code.selected()
+    if selected.trim().is_empty() { t.code.text.clone() } else { selected }
+}
+
+fn App.run(mut s: App) {
+    let .Some(i) = s.at() else { return }
+    let .Some(project) = s.active() else { return }
+    let code = s.tinkers[i].to_run()
+    if s.tinkers[i].running is .Some(_) || code.trim().is_empty() { return }
+    let serial = s.next_serial()
+    s.tinkers[i].running = .Some(Running { serial, code: code.clone(), stage: "Running…", started: s.now })
+    s.jobs.push(.Run { serial, project, code, php_path: s.settings.php_path.clone() })
+}
+
+/// Ends the run, and whatever processes it started: the worker sees that no tinker has it any more.
+fn App.stop(mut s: App) {
+    let .Some(i) = s.at() else { return }
+    let .Some(running) = s.tinkers[i].running.clone() else { return }
+    let ms = (s.now - running.started) / 1000000
+    s.tinkers[i].running = .None
+    s.tinkers[i].result = .Some(Shown { state: .Stopped, raw: "Run stopped.", timing: milliseconds(ms.to_f64()) })
+    s.jobs.push(.Record { id: s.tinkers[i].project, code: running.code, ms })
+}
+
+/// The runs that are still wanted.
+fn App.wanted_runs(s: App) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for t in s.tinkers { if t.running is .Some(r) { out.push(r.serial) } }
+    out
+}
+
+fn App.ran(mut s: App, serial: u64, outcome: nexus.tinker.Outcome) {
+    for i in 0..s.tinkers.len() {
+        let mine = s.tinkers[i].running is .Some(r) && r.serial == serial
+        if !mine { continue }
+        s.tinkers[i].running = .None
+        s.tinkers[i].result = .Some(Shown.new(outcome, s.tinkers[i].preferred))
+    }
+}
+
+fn Shown.new(outcome: nexus.tinker.Outcome, preferred: Option<View>) -> Shown {
+    let total = milliseconds(outcome.elapsed_ms.to_f64())
+    let shown = Shown {
+        state: if outcome.ok { .Finished } else { .Failed }
+        raw: outcome.raw.clone(), timing: total.clone()
+        logged: outcome.logs.len(), window: nexus.logs.window_of(outcome.logs)
+    }
+    if outcome.envelope is .Some(e) {
+        if e.ms is .Some(ms) { shown.timing = "${milliseconds(ms)} · $total in total" }
+        shown.type_name = e.type_name.clone()
+        shown.queries = e.queries.clone()
+        shown.repeats = repeats(e.queries)
+        shown.suspects = suspects(e.queries)
+        shown.root = .Some(e.root.clone())
+        // What the code printed is only in the raw output...
+        shown.view = if e.root.kind is .Null && !shown.raw.trim().is_empty() { .Raw } else { .Tree }
+        if e.table is .Some(t) { shown.table = .Some(Grid.new(t)); shown.view = .Table }
+    }
+    if preferred is .Some(view) && shown.views().contains(view) { shown.view = view }
+    shown
+}
+
+fn Shown.views(r: Shown) -> Vec<View> {
+    let out: Vec<View> = []
+    if r.table is .Some(_) { out.push(.Table) }
+    if r.root is .Some(_) { out.push(.Tree) }
+    if !r.queries.is_empty() { out.push(.Sql) }
+    out.push(.Raw)
+    out
+}
+
+fn Shown.unfold(mut r: Shown, path: str) {
+    if r.open.contains(path) { r.open.retain(|p| p != path) } else { r.open.push(path.clone()) }
+    r.picked = path.clone()
+}
+
+fn App.change_result(mut s: App, change: |mut Shown| -> ()) {
+    let .Some(i) = s.at() else { return }
+    let .Some(r) = s.tinkers[i].result.take() else { return }
+    change(mut r)
+    s.tinkers[i].result = .Some(r)
+}
+
+fn App.change_grid(mut s: App, change: |mut Grid| -> ()) {
+    s.change_result(|mut r| {
+        let .Some(g) = r.table.take() else { return }
+        change(mut g)
+        r.table = .Some(g)
+    })
+}
+
+fn App.export(mut s: App, json: bool) {
+    let .Some(i) = s.at() else { return }
+    let text = ""
+    if s.tinkers[i].result is .Some(r) && r.table is .Some(g) { text = if json { g.json() } else { g.csv() } }
+    if !text.is_empty() { s.save_as(if json { "nexus-result.json" } else { "nexus-result.csv" }, std.bytes.of_str(text)) }
+}
+
+fn milliseconds(ms: f64) -> str {
+    if ms < 10.0 { "${decimals(ms, 2)} ms" } else if ms < 1000.0 { "${decimals(ms, 0)} ms" } else { "${decimals(ms / 1000.0, 2)} s" }
+}
+
+/// A number that isn't negative, with this many digits after the point.
+fn decimals(value: f64, places: u64) -> str {
+    let scale: u64 = 1
+    for _ in 0..places { scale *= 10 }
+    let whole = (value * scale.to_f64() + 0.5).to_u64()
+    if places == 0 { return "$whole" }
+    let rest = "${whole % scale}"
+    while rest.len() < places { rest = "0$rest" }
+    "${whole / scale}.$rest"
+}
+
+/// One line of the tree.
+struct Leaf {
+    path: str,
+    depth: u64,
+    key: str = "",
+    value: str,
+    kind: nexus.tinker.Kind,
+    folds: bool = false,
+    open: bool = false,
+    /// The line cuts its text short.
+    cut: bool = false,
+}
+
+priv const LINE: u64 = 160
+
+/// The lines of a tree that are showing.
+fn leaves(root: nexus.tinker.Node, open: Vec<str>) -> Vec<Leaf> {
+    let out: Vec<Leaf> = []
+    grow(mut out, root, open, "0", "", 0)
+    out
+}
+
+priv fn grow(mut out: Vec<Leaf>, node: nexus.tinker.Node, open: Vec<str>, path: str, key: str, depth: u64) {
+    let hidden = node.truncated && !(node.kind is .String)
+    let folds = !node.entries.is_empty() || (hidden && node.is_container())
+    let is_open = open.contains(path)
+    let (value, short) = leaf_value(node)
+    out.push(Leaf { path: path.clone(), depth, key: key.clone(), value, kind: node.kind, folds, open: is_open, cut: short })
+    if !folds || !is_open { return }
+    for i in 0..node.entries.len() { grow(mut out, node.entries[i].node, open, "$path.$i", node.entries[i].key, depth + 1) }
+    if hidden {
+        let more = if node.count > node.entries.len() { "… ${node.count - node.entries.len()} more" } else { "…" }
+        out.push(Leaf { path: "$path.rest", depth: depth + 1, value: more, kind: .Opaque })
+    }
+}
+
+/// A value on one line, and whether there was more of it.
+priv fn leaf_value(node: nexus.tinker.Node) -> (str, bool) {
+    match node.kind {
+        .Null => ("null", false)
+        .Bool | .Number => (node.text.clone(), false)
+        .String => {
+            let line = node.text.replace("\n", "⏎")
+            if node.text.contains("\n") || node.truncated || line.char_count() > LINE { ("\"${nexus.shorten(line, LINE)}…\"", true) } else { ("\"$line\"", false) }
+        }
+        .List | .Assoc => ("array(${node.count})", false)
+        .Collection => ("${if node.class.is_empty() { "Collection" } else { node.class }} (${node.count})", false)
+        _ => ("${node.class} ${node.preview}".trim().clone(), false)
+    }
+}
+
+/// The node at a path such as `0.3.1`.
+fn node_at(root: nexus.tinker.Node, path: str) -> Option<str> {
+    let names: Vec<str> = [part.clone() for part in path.split(".")]
+    text_at(root, names, 1)
+}
+
+priv fn text_at(node: nexus.tinker.Node, path: Vec<str>, depth: u64) -> Option<str> {
+    if depth >= path.len() { return if node.kind is .String { .Some(node.text.clone()) } else { .None } }
+    let index = (try std.text.parse_u64(path[depth])).ok()?
+    if index < node.entries.len() { text_at(node.entries[index].node, path, depth + 1) } else { .None }
+}

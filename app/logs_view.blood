@@ -1,0 +1,186 @@
+/// Draws the active project's log.
+namespace nexus.app
+
+priv const FRAMES: u64 = 6
+
+/// A long message is cut to one line, so there's more to see.
+fn has_more(e: nexus.logs.Entry) -> bool { !e.details.is_empty() || e.message.len() > 80 }
+
+/// What an open entry shows, as the ranges of its text's lines, and how tall the whole row is.
+struct Details { text: str, lines: Vec<(u64, u64)>, frames: Vec<nexus.logs.Frame>, h: f32 }
+
+priv const SMALL_H: f32 = 18.0
+
+fn details(e: nexus.logs.Entry, folder: str, columns: u64) -> Details {
+    let text = relative(e.text(), folder)
+    let lines = wrapped(text, columns)
+    let frames = own_frames(e.frames)
+    if frames.len() > FRAMES { frames.truncate(FRAMES) }
+    let above = if frames.len() > 1 { frames.len().to_f32() * 28.0 } else { 28.0 }
+    Details { h: above + 8.0 + lines.len().to_f32() * SMALL_H + 10.0, text, lines, frames }
+}
+
+fn logs_view(mut v: ui.View<Msg>, k: Look, s: App, w: f32, h: f32) {
+    let l = s.logs
+    v.col("logs", ui.Box { w: px(w), h: px(h) }) { mut v =>
+        filters(mut v, k, s)
+        rule(mut v, k, "rule")
+        let left = h - BAR_H - 1.0
+        let php = s.active() is .Some(p) && p.language is .Php
+        match l.status {
+            .Opening => v.row("opening", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+                ui.kit.spinner(mut v, "spinner", 18.0, k.muted)
+            }
+            .Missing => if php {
+                blank(mut v, k, .Logs, "No log file yet", "Nexus looks for *.log files in storage/logs, and starts following as soon as there is one.") { mut _v => }
+            } else {
+                let language = if s.active() is .Some(p) { p.language.label() } else { "" }
+                blank(mut v, k, .Logs, "No log file yet", "Laravel for $language logs to the terminal unless LOG_CHANNEL names a file. Nexus can add the daily file to it, beside what's there.") { mut v =>
+                    button(mut v, k, "enable-daily", "Add the daily log file", .Quiet, .DailyLog)
+                }
+            }
+            .File { .. } => if !l.rows.is_empty() {
+                log_list(mut v, k, s, w, left)
+            } else if l.entries.entries.is_empty() {
+                blank(mut v, k, .Logs, "Nothing logged yet", "New entries appear here as the app writes them.") { mut _v => }
+            } else {
+                blank(mut v, k, .Search, "No entries match", "Try another search, or show every level.") { mut v =>
+                    button(mut v, k, "clear-filters", "Clear filters", .Quiet, .ClearFilters)
+                }
+            }
+        }
+    }
+}
+
+priv fn dot(mut v: ui.View<Msg>, key: str, color: ui.Color) {
+    let style = v.style(ui.Style { bg: .Some(color), corners: .Circle })
+    v.rect(key, ui.Box { w: px(6.0), h: px(6.0), style })
+}
+
+priv fn filters(mut v: ui.View<Msg>, k: Look, s: App) {
+    bar(mut v, "log-filters", BAR_H) { mut v =>
+        input(mut v, k, "log-search", "Search the log", s.logs.search, px(200.0), |move text| .LogSearch { text })
+        for level in s.logs.levels_present() {
+            let on = s.logs.levels.contains(level)
+            let name = level.name()
+            let style = ui.Style { bg: .Some(if on { k.selected } else { ui.Color.clear() }), hover_bg: .Some(k.hover), radius: 6.0 }
+            let text = plain(mut v, SMALL_PT, if on { k.text } else { k.muted })
+            press(mut v, "level-$name", name, .Hug, px(26.0), style, if on { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, .Level { level }) { mut v =>
+                v.row("inside", ui.Box { w: .Hug, h: .Fill, gap: 6.0, align: .Center, pad: ui.Insets { left: 8.0, top: 0.0, right: 8.0, bottom: 0.0 } }) { mut v =>
+                    dot(mut v, "dot", k.level(level))
+                    v.text("name", name, text)
+                    v.decorative()
+                }
+            }
+        }
+        if s.logs.window is .Some(_) { button(mut v, k, "log-window", "During the last run ×", .Quiet, .AllTimes) }
+        v.space()
+        if s.logs.status is .File { path } {
+            dot(mut v, "following", k.success)
+            muted(mut v, k, "file", nexus.file_name(path))
+            button(mut v, k, "clear-view", "Clear", .Bare, .ClearView)
+            icon_button(mut v, k, "empty-log", "Empty the log file…", .Trash, .Ask { dialog: .EmptyLog { path: path.clone() } })
+        }
+    }
+}
+
+priv fn log_list(mut v: ui.View<Msg>, k: Look, s: App, w: f32, h: f32) {
+    let l = s.logs
+    let folder = if s.active() is .Some(p) { p.path.clone() } else { "" }
+    let small_w = s.char_w * SMALL_PT / CODE_PT
+    let columns = ((w - 24.0) / small_w).to_u64()
+    // Open entries are as tall as their text, so each row's place is the sum of those before it...
+    let open: Vec<Details> = []
+    let heights: Vec<f32> = Vec.with_capacity(l.rows.len())
+    let which: Vec<Option<u64>> = Vec.with_capacity(l.rows.len())
+    let total: f32 = 0.0
+    for row in l.rows {
+        let tall = ROW_H
+        let mine: Option<u64> = .None
+        let entry = l.entries.entries[row.index]
+        if l.expanded.contains(row.id) && has_more(entry) {
+            let shown = details(entry, folder, columns)
+            tall += shown.h
+            mine = .Some(open.len())
+            open.push(shown)
+        }
+        heights.push(tall)
+        which.push(mine)
+        total += tall
+    }
+    let at = bounded(if l.stick { total } else { l.top }, total, h)
+    let first: u64 = 0
+    let y: f32 = 0.0
+    while first + 1 < heights.len() && y + heights[first] <= at { y += heights[first]; first += 1 }
+    let end = first
+    let reached = y
+    while end < heights.len() && reached < at + h { reached += heights[end]; end += 1 }
+    v.stack("log-body", ui.Box { w: px(w), h: px(h) }) { mut v =>
+        rolled(mut v, k, "log-list", .Logs, at, total, w, h, Window { first, end, within: at - y, count: l.rows.len() }) { mut v =>
+            for i in first..end {
+                let row = l.rows[i]
+                let entry = l.entries.entries[row.index]
+                let tint = v.style(ui.Style { bg: if entry.level.is_error() { .Some(k.danger.with_alpha(0.08)) } else { .None }, clip_children: true })
+                v.col("entry-${row.id}", ui.Box { w: px(w), h: px(heights[i]), style: tint }) { mut v =>
+                    entry_line(mut v, k, entry, row, w, which[i] is .Some(_))
+                    if which[i] is .Some(d) { entry_details(mut v, k, s, entry, open[d], folder, w) }
+                }
+            }
+        }
+        if at + h < total - 1.0 {
+            v.col("latest-place", ui.Box { w: .Fill, h: .Fill, justify: .End, pad: ui.Insets.all(16.0) }) { mut v =>
+                v.row("latest-row", ui.Box { w: .Fill, justify: .End }) { mut v =>
+                    button(mut v, k, "log-latest", "Latest ↓", .Strong, .Latest)
+                }
+            }
+        }
+    }
+}
+
+priv fn entry_line(mut v: ui.View<Msg>, k: Look, e: nexus.logs.Entry, row: Row, w: f32, open: bool) {
+    let more = has_more(e)
+    let style = ui.Style { bg: .Some(ui.Color.clear()), hover_bg: if more { .Some(k.hover) } else { .None }, border_w: 0.0 }
+    // The date is the same all the way down, and the full time is in the details...
+    let time = if e.time.len() >= 19 { nexus.cut(e.time, 11, 19) } else { e.time.clone() }
+    let first = nexus.cut(e.message, 0, line_to(e.message, 0))
+    if more {
+        press(mut v, "line", first, px(w), px(ROW_H), style, if open { ui.EXPANDED } else { 0 }, .Expand { id: e.id }) { mut v =>
+            entry_cells(mut v, k, e, row, time, first)
+        }
+    } else {
+        entry_cells(mut v, k, e, row, time, first)
+    }
+}
+
+priv fn entry_cells(mut v: ui.View<Msg>, k: Look, e: nexus.logs.Entry, row: Row, time: str, first: str) {
+    v.row("cells", ui.Box { w: .Fill, h: px(ROW_H), gap: 10.0, align: .Center, pad: ui.Insets { left: 12.0, top: 0.0, right: 16.0, bottom: 0.0 } }) { mut v =>
+        let faint = mono(mut v, SMALL_PT, k.faint)
+        v.text_box("time", time, px(62.0), px(SMALL_H), faint)
+        let level = mono(mut v, SMALL_PT, k.level(e.level))
+        v.text_box("level", e.level.name(), px(68.0), px(SMALL_H), level)
+        let text = mono(mut v, SMALL_PT, k.text)
+        v.text_box("message", first, .Fill, px(SMALL_H), text)
+        if row.repeats > 1 { badge(mut v, "repeats", "×${row.repeats}", k.muted) }
+        if !e.source.is_empty() { muted(mut v, k, "source", e.source) }
+    }
+}
+
+priv fn entry_details(mut v: ui.View<Msg>, k: Look, s: App, e: nexus.logs.Entry, d: Details, folder: str, w: f32) {
+    v.col("details", ui.Box { w: px(w), h: px(d.h), pad: ui.Insets { left: 12.0, top: 0.0, right: 12.0, bottom: 10.0 } }) { mut v =>
+        v.row("frames", ui.Box { w: .Fill, h: .Hug }) { mut v =>
+            v.col("files", ui.Box { w: .Fill, min_h: 28.0 }) { mut v =>
+                for i in 0..d.frames.len() {
+                    let f = d.frames[i]
+                    button(mut v, k, "frame-$i", "${relative(f.file, folder)}:${f.line}", .Bare, .OpenFrame { file: f.path(folder), line: f.line })
+                }
+            }
+            icon_button(mut v, k, "copy-entry", "Copy the entry", .Copy, .Copy { text: e.text() })
+        }
+        v.spacer("gap", .Fill, px(8.0))
+        let style = v.style(ui.Style { font: ui.Font.sized(SMALL_PT, ui.FACE_MONO), color: .Some(k.muted), skip_text_measure: true })
+        for i in 0..d.lines.len() {
+            let (from, to) = d.lines[i]
+            v.text_box("text-$i", untabbed(nexus.cut(d.text, from, to), 0), .Fill, px(SMALL_H), style)
+        }
+    }
+}

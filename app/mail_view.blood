@@ -1,0 +1,287 @@
+/// Draws the inbox.
+namespace nexus.app
+
+priv const MAIL_H: f32 = 58.0
+priv const HEAD_H: f32 = 44.0
+
+fn mail_tools(mut v: ui.View<Msg>, k: Look, s: App) {
+    v.space()
+    if s.mail.server() is .None { return }
+    icon_button(mut v, k, "connections-button", "Project connections", .Plug, .Open { popup: .Connections })
+    if !s.mail.messages.is_empty() { icon_button(mut v, k, "delete-mail", "Delete all mail…", .Trash, .Ask { dialog: .DeleteMail }) }
+}
+
+/// Which projects send their mail to this server.
+fn connections(mut v: ui.View<Msg>, k: Look, s: App, right: f32) {
+    let .Some(server) = s.mail.server() else { return }
+    float(mut v, k, "connections", right - 416.0, TOOLBAR_H, 400.0) { mut v =>
+        v.col("inside", ui.Box { w: .Fill, gap: 10.0, pad: ui.Insets.all(10.0) }) { mut v =>
+            let title = strong(mut v, 13.0, k.text)
+            v.text("title", "Project connections", title)
+            let small = plain(mut v, SMALL_PT, k.muted)
+            v.text_box("server", "${server.kind.label()} at ${server.url}, which receives mail on ${server.smtp_host}:${server.smtp_port}.", .Fill, .Hug, small)
+            v.scroll("projects", ui.Box { w: .Fill, max_h: 320.0, gap: 8.0 }) { mut v =>
+                for link in s.mail.links {
+                    let .Some(p) = s.project(link.project) else { continue }
+                    let (state, can) = match link.wiring {
+                        .None => ("Checking…", false)
+                        .Some(w) => match w {
+                            .Connected => ("Connected", false)
+                            .Elsewhere { mailer } => ("Sends to $mailer", true)
+                            .NoSmtp => ("Needs a mailer that sends over SMTP", false)
+                            .NoEnv => ("Has no .env file", false)
+                        }
+                    }
+                    v.row("connection-${p.id}", ui.Box { w: .Fill, gap: 10.0, align: .Center }) { mut v =>
+                        language_badge(mut v, p.language)
+                        v.col("words", ui.Box { w: .Fill, gap: 1.0 }) { mut v =>
+                            let name = plain(mut v, 12.5, k.text)
+                            v.text_box("name", p.name, .Fill, px(17.0), name)
+                            v.text_box("state", state, .Fill, px(16.0), small)
+                        }
+                        if can { button(mut v, k, "connect", "Connect", .Quiet, .Connect { id: p.id }) }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn mail_view(mut v: ui.View<Msg>, k: Look, s: App, x: f32, w: f32, h: f32) {
+    let m = s.mail
+    if m.found is .None {
+        v.row("looking", ui.Box { w: px(w), h: px(h), align: .Center, justify: .Center }) { mut v =>
+            ui.kit.spinner(mut v, "spinner", 18.0, k.muted)
+        }
+        return
+    }
+    if m.server() is .None {
+        v.col("no-server", ui.Box { w: px(w), h: px(h) }) { mut v =>
+            blank(mut v, k, .Mail, "No mail server is running", "Start smtp4dev, Mailpit or MailHog and its mail shows up here. Nexus can also download and run Mailpit for you.") { mut v =>
+                button(mut v, k, "mail-settings", "Mail settings…", .Quiet, .Ask { dialog: .Settings })
+            }
+        }
+        return
+    }
+    let left = (w * m.share).to_u64().to_f32()
+    v.row("mail", ui.Box { w: px(w), h: px(h) }) { mut v =>
+        v.col("mail-list-pane", ui.Box { w: px(left), h: px(h) }) { mut v =>
+            bar(mut v, "mail-filters", BAR_H) { mut v =>
+                input(mut v, k, "mail-search", "Search mail", m.search, .Fill, |move text| .MailSearch { text })
+                if !s.projects.is_empty() { button(mut v, k, "mail-sender", "${sender_name(s)} ▾", .Quiet, .Open { popup: .Sender }) }
+            }
+            rule(mut v, k, "rule")
+            mail_list(mut v, k, s, left, h - BAR_H - 1.0)
+        }
+        divider(mut v, k, "divider", .Mail, true, x, w)
+        v.col("message", ui.Box { w: px(w - left - 3.0), h: px(h) }) { mut v =>
+            message(mut v, k, s, w - left - 3.0, h)
+        }
+    }
+}
+
+priv fn sender_name(s: App) -> str {
+    match s.mail.sender {
+        .Anyone => "Everyone"
+        .Others => "Other senders"
+        .Project { id } => if s.project(id) is .Some(p) { nexus.shorten(p.name, 18) } else { "Everyone" }
+    }
+}
+
+fn sender_menu(mut v: ui.View<Msg>, k: Look, s: App, right: f32) {
+    let start = if s.sidebar { SIDEBAR_W + 1.0 } else { 0.0 }
+    let edge = start + (right - start) * s.mail.share
+    float(mut v, k, "senders", edge - 212.0, TOOLBAR_H + BAR_H - 4.0, 200.0) { mut v =>
+        menu_item(mut v, k, "all", "Everyone", false, s.mail.sender is .Anyone, .From { sender: .Anyone })
+        for p in s.projects { menu_item(mut v, k, "project-${p.id}", p.name, false, s.mail.sender == Sender.Project { id: p.id }, .From { sender: .Project { id: p.id } }) }
+        menu_item(mut v, k, "others", "Other senders", false, s.mail.sender is .Others, .From { sender: .Others })
+    }
+}
+
+priv fn mail_list(mut v: ui.View<Msg>, k: Look, s: App, w: f32, h: f32) {
+    let m = s.mail
+    if m.rows.is_empty() {
+        let (title, hint) = if m.messages.is_empty() { ("No mail yet", "Messages appear here as your apps send them.") } else { ("No messages match", "Try another search or sender.") }
+        blank(mut v, k, .Mail, title, hint) { mut _v => }
+        return
+    }
+    let total = m.rows.len().to_f32() * MAIL_H
+    let at = bounded(m.top, total, h)
+    let shown = window_on(m.rows.len(), MAIL_H, at, h)
+    rolled(mut v, k, "mail-list", .Mail, at, total, w, h, shown) { mut v =>
+        for i in shown.first..shown.end { summary(mut v, k, s, m.messages[m.rows[i]], w) }
+    }
+}
+
+priv fn summary(mut v: ui.View<Msg>, k: Look, s: App, l: Listed, w: f32) {
+    let m = l.summary
+    let selected = s.mail.opened is .Some(o) && o.id == m.id
+    let from = m.from.short()
+    let style = ui.Style { bg: .Some(if selected { k.selected } else { ui.Color.clear() }), hover_bg: .Some(if selected { k.selected } else { k.hover }) }
+    let label = "${if m.read { "" } else { "Unread: " }}${subject(m.subject)} from $from"
+    press(mut v, "mail-${m.id}", label, px(w), px(MAIL_H), style, if selected { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, .Message { id: m.id.clone() }) { mut v =>
+        v.row("line", ui.Box { w: .Fill, h: .Fill, gap: 10.0, align: .Center, pad: ui.Insets { left: 12.0, top: 0.0, right: 14.0, bottom: 0.0 } }) { mut v =>
+            dot(mut v, "dot", if m.read { ui.Color.clear() } else { k.accent })
+            v.col("words", ui.Box { w: .Fill, gap: 3.0 }) { mut v =>
+                let face = if m.read { ui.FACE_REGULAR } else { ui.FACE_SEMIBOLD }
+                v.row("first", ui.Box { w: .Fill, gap: 8.0, align: .Center }) { mut v =>
+                    let name = v.style(ui.Style { font: ui.Font.sized(12.5, face), color: .Some(k.text) })
+                    v.text_box("from", from, .Fill, px(18.0), name)
+                    v.decorative()
+                    if s.mail.project_for(m.from.address) is .Some(id) && s.project(id) is .Some(p) { badge(mut v, "project", nexus.shorten(p.name, 16), k.muted); v.decorative() }
+                    muted(mut v, k, "when", l.when)
+                    v.decorative()
+                }
+                let title = v.style(ui.Style { font: ui.Font.sized(12.5, face), color: .Some(if m.read { k.muted } else { k.text }) })
+                v.text_box("subject", subject(m.subject), .Fill, px(18.0), title)
+                v.decorative()
+            }
+        }
+    }
+}
+
+priv fn message(mut v: ui.View<Msg>, k: Look, s: App, w: f32, h: f32) {
+    let .Some(o) = s.mail.opened else {
+        blank(mut v, k, .Mail, "Choose a message", "Its text, source and attachments appear here.") { mut _v => }
+        return
+    }
+    let .Some(m) = o.message else {
+        v.row("loading", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+            ui.kit.spinner(mut v, "spinner", 18.0, k.muted)
+        }
+        return
+    }
+    headers(mut v, k, s, o, m)
+    rule(mut v, k, "rule")
+    match s.mail.body {
+        .Source => source_view(mut v, k, s, m, w)
+        .Html => page(mut v, o.id) { mut v =>
+            markdown_view(mut v, k, o.markdown)
+        }
+        .Text => page(mut v, o.id) { mut v =>
+            let style = plain(mut v, 13.5, k.text)
+            v.text_box("text", m.text ?? "This message has no text part.", .Fill, .Hug, style)
+        }
+    }
+}
+
+/// Keyed by the message, so that a new one starts at its top.
+@inline
+priv fn page(mut v: ui.View<Msg>, id: str, body: |mut ui.View<Msg>| -> ()) {
+    let whole = v.open_scroll("body-$id", ui.Box { w: .Fill, h: .Fill, gap: 10.0, pad: ui.Insets.all(16.0) })
+    body(mut v)
+    v.end(move whole)
+}
+
+priv fn source_view(mut v: ui.View<Msg>, k: Look, s: App, m: nexus.mail.Message, w: f32) {
+    // The headers above are as tall as their text, so this takes what they leave...
+    v.scroll("source", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets.all(14.0) }) { mut v =>
+        let style = mono(mut v, SMALL_PT, k.text)
+        let lines = wrapped(m.source, ((w - 28.0) / (s.char_w * SMALL_PT / CODE_PT)).to_u64())
+        for i in 0..lines.len() {
+            if i == SOURCE_LINES { muted(mut v, k, "more", "… ${lines.len() - SOURCE_LINES} more lines"); break }
+            let (from, to) = lines[i]
+            v.text_box("line-$i", untabbed(nexus.cut(m.source, from, to), 0), .Fill, px(18.0), style)
+        }
+    }
+}
+
+/// An attachment makes a source very long, and all of these are laid out.
+priv const SOURCE_LINES: u64 = 1500
+
+priv fn people(all: Vec<nexus.mail.Person>) -> str { std.text.join([p.text() for p in all], ", ") }
+
+priv fn fact(mut v: ui.View<Msg>, k: Look, name: str, value: str) {
+    v.row(name, ui.Box { w: .Fill, gap: 8.0 }) { mut v =>
+        let small = plain(mut v, SMALL_PT, k.muted)
+        v.text_box("name", name, px(36.0), .Hug, small)
+        let text = plain(mut v, SMALL_PT, k.text)
+        v.text_box("value", value, .Fill, .Hug, text)
+    }
+}
+
+priv fn headers(mut v: ui.View<Msg>, k: Look, s: App, o: Opened, m: nexus.mail.Message) {
+    v.col("message-headers", ui.Box { w: .Fill, gap: 8.0, pad: ui.Insets { left: 16.0, top: 12.0, right: 12.0, bottom: 10.0 } }) { mut v =>
+        v.row("title", ui.Box { w: .Fill, gap: 12.0 }) { mut v =>
+            let title = strong(mut v, 14.5, k.text)
+            v.text_box("subject", subject(m.subject), .Fill, .Hug, title)
+            muted(mut v, k, "when", o.when)
+        }
+        v.col("facts", ui.Box { w: .Fill, gap: 3.0 }) { mut v =>
+            fact(mut v, k, "From", m.from.text())
+            fact(mut v, k, "To", people(m.to))
+            if !m.cc.is_empty() { fact(mut v, k, "Cc", people(m.cc)) }
+        }
+        for i in 0..m.attachments.len() {
+            let a = m.attachments[i]
+            v.row("file-$i", ui.Box { w: .Fill }) { mut v =>
+                button(mut v, k, "attachment", "${a.file_name()} · ${file_size(a.bytes.len())}", .Quiet, .Attachment { index: i })
+            }
+        }
+        v.row("bar", ui.Box { w: .Fill, gap: 8.0, align: .Center }) { mut v =>
+            let bodies: Vec<Body> = []
+            if m.html is .Some(_) { bodies.push(.Html) }
+            if m.text is .Some(_) || m.html is .None { bodies.push(.Text) }
+            bodies.push(.Source)
+            let labels: Vec<str> = [match b { .Html => "HTML", .Text => "Text", .Source => "Source" } for b in bodies]
+            choices(mut v, k, "mail-body", labels, bodies.find_index(|b| b == s.mail.body), |i| .Body { body: bodies[i] })
+            v.space()
+            if m.html is .Some(_) { button(mut v, k, "open-in-browser", "Open in browser", .Bare, .Browser) }
+        }
+    }
+}
+
+/// The Markdown that `nexus.mail.markdown` made of a message. Links are buttons under their
+/// paragraph, showing the address, since text here has one style for a whole block.
+priv fn markdown_view(mut v: ui.View<Msg>, k: Look, text: str) {
+    let n: u64 = 0
+    for part in text.split("\n\n") {
+        let block = part.trim().clone()
+        if block.is_empty() { continue }
+        n += 1
+        let depth: u64 = 0
+        while depth < block.len() && block.byte(depth) == '#' { depth += 1 }
+        let heading = depth > 0 && depth < block.len() && block.byte(depth) == ' '
+        let quoted = block.starts_with("> ")
+        let source = if heading { nexus.cut(block, depth + 1, block.len()) } else if quoted { block.replace("\n> ", "\n").replace("> ", "") } else { block }
+        let (words, links) = flat(source)
+        let style = if heading { strong(mut v, if depth == 1 { 19.0 } else if depth == 2 { 16.0 } else { 14.0 }, k.text) } else { plain(mut v, 13.5, if quoted { k.muted } else { k.text }) }
+        v.col_ix(n, ui.Box { w: .Fill, gap: 4.0 }) { mut v =>
+            if block == "---" { rule(mut v, k, "rule") } else if !words.trim().is_empty() { v.text_box("words", words, .Fill, .Hug, style) }
+            for i in 0..links.len() {
+                let link = v.style(ui.Style { font: ui.Font.sized(SMALL_PT, ui.FACE_REGULAR), color: .Some(k.accent), bg: .Some(ui.Color.clear()), hover_bg: .Some(k.hover), radius: 4.0, pad: ui.Insets { left: 4.0, top: 3.0, right: 4.0, bottom: 3.0 } })
+                v.button_box("link-$i", "↗ ${nexus.shorten(links[i], 90)}", .Hug, px(22.0), link, .Link { url: links[i].clone() })
+            }
+        }
+    }
+}
+
+/// A block's text without its marks, and the addresses it links to.
+fn flat(text: str) -> (str, Vec<str>) {
+    let out = ""
+    let links: Vec<str> = []
+    let at: u64 = 0
+    while at < text.len() {
+        let b = text.byte(at)
+        if b == '\\' && at + 1 < text.len() && !nexus.is_word(text.byte(at + 1)) && text.byte(at + 1) != '\n' {
+            out.push_byte(text.byte(at + 1))
+            at += 2
+            continue
+        }
+        if b == '[' {
+            let middle = text.find_from("](", at) ?? text.len()
+            let end = text.find_from(")", middle) ?? text.len()
+            if end < text.len() {
+                out.push(nexus.cut(text, at + 1, middle).replace("**", ""))
+                let url = nexus.cut(text, middle + 2, end)
+                if !links.contains(url) { links.push(url) }
+                at = end + 1
+                continue
+            }
+        }
+        if text.matches_at(at, "**") { at += 2; continue }
+        out.push_byte(b)
+        at += 1
+    }
+    (out, links)
+}

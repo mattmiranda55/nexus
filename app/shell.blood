@@ -1,0 +1,290 @@
+/// The window around the views: the sidebar, the toolbar, dialogs and notices.
+namespace nexus.app
+
+const TOOLBAR_H: f32 = 48.0
+const SIDEBAR_W: f32 = 240.0
+
+/// Where the main part of the window starts, and its size below the toolbar.
+fn App.main_area(s: App, w: f32, h: f32) -> (f32, f32, f32) {
+    let x = if s.sidebar { SIDEBAR_W + 1.0 } else { 0.0 }
+    (x, w - x, h - TOOLBAR_H)
+}
+
+fn draw(s: App, mut v: ui.View<Msg>) {
+    let k = Look.of(s.settings.theme)
+    let (w, h) = (v.width(), v.height())
+    let (x, main_w, main_h) = s.main_area(w, h)
+    let root = v.style(ui.Style { bg: .Some(k.bg), color: .Some(k.text) })
+    v.stack("window", ui.Box { w: px(w), h: px(h), style: root }) { mut v =>
+        if s.dialog is .None { shortcuts(mut v) }
+        v.row("app", ui.Box { w: px(w), h: px(h) }) { mut v =>
+            if s.sidebar {
+                sidebar(mut v, k, s, h)
+                upright(mut v, k, "side-rule")
+            }
+            v.col("main", ui.Box { w: px(main_w), h: px(h) }) { mut v =>
+                toolbar(mut v, k, s, main_w)
+                if s.place is .Mail {
+                    mail_view(mut v, k, s, x, main_w, main_h)
+                } else if s.at() is .Some(i) {
+                    if s.tab is .Tinker { tinker_view(mut v, k, s, i, x, main_w, main_h) } else { logs_view(mut v, k, s, main_w, main_h) }
+                } else {
+                    v.col("welcome", ui.Box { w: px(main_w), h: px(main_h) }) { mut v =>
+                        blank(mut v, k, .Folder, "Add a Laravel project", "Nexus works with Laravel apps in PHP, Rust and Go. Choose a project's folder to tinker with it and read its logs.") { mut v =>
+                            button(mut v, k, "welcome-add", "Add a project…", .Strong, .PickProject)
+                        }
+                    }
+                }
+            }
+        }
+        popup(mut v, k, s, x, main_w)
+        if s.dialog is .Some(d) { dialog(mut v, k, s, d, w, h) }
+        notices(mut v, k, s, w, h)
+    }
+}
+
+priv fn shortcuts(mut v: ui.View<Msg>) {
+    let cmd = ui.Mods { cmd: true }
+    v.key(.Char { ch: 44 }, cmd, .Ask { dialog: .Settings })
+    v.key(.Char { ch: 49 }, cmd, .Show { tab: .Tinker })
+    v.key(.Char { ch: 50 }, cmd, .Show { tab: .Logs })
+    v.key(.Char { ch: 51 }, cmd, .Go { place: .Mail })
+    v.key(.Char { ch: 98 }, cmd, .Sidebar)
+    v.key(.Enter, cmd, .Run)
+    v.key(.Escape, ui.Mods {}, .Close)
+}
+
+priv fn toolbar(mut v: ui.View<Msg>, k: Look, s: App, w: f32) {
+    v.col("toolbar", ui.Box { w: px(w), h: px(TOOLBAR_H) }) { mut v =>
+        v.stack("bar", ui.Box { w: px(w), h: px(TOOLBAR_H - 1.0) }) { mut v =>
+            if s.place is .Project && s.active() is .Some(_) {
+                v.row("middle", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+                    choices(mut v, k, "tabs", ["Tinker", "Logs"], .Some(if s.tab is .Tinker { 0 } else { 1 }), |i| .Show { tab: if i == 0 { .Tinker } else { .Logs } })
+                }
+            }
+            bar(mut v, "ends", TOOLBAR_H - 1.0) { mut v =>
+                icon_button(mut v, k, "sidebar", if s.sidebar { "Hide the sidebar" } else { "Show the sidebar" }, .Panel, .Sidebar)
+                let name = v.style(ui.Style { font: ui.Font.sized(13.0, ui.FACE_SEMIBOLD), color: .Some(k.text) })
+                if s.place is .Mail {
+                    v.text("title", "Mail", name)
+                    mail_tools(mut v, k, s)
+                } else if s.active() is .Some(p) {
+                    v.text("title", p.name, name)
+                    v.space()
+                    if s.tab is .Tinker {
+                        icon_button(mut v, k, "layout", if s.settings.side_by_side { "Put the result below" } else { "Put the result beside" }, if s.settings.side_by_side { .Below } else { .Beside }, .Beside)
+                        icon_button(mut v, k, "history", "Run history", .Clock, .Ask { dialog: .History })
+                    }
+                }
+            }
+        }
+        rule(mut v, k, "rule")
+    }
+}
+
+@inline
+priv fn side_row(mut v: ui.View<Msg>, k: Look, key: str, label: str, h: f32, selected: bool, move msg: Msg, body: |mut ui.View<Msg>| -> ()) {
+    let style = ui.Style { bg: .Some(if selected { k.selected } else { ui.Color.clear() }), hover_bg: .Some(if selected { k.selected } else { k.hover }), radius: 6.0 }
+    let whole = open_press(mut v, key, label, .Fill, px(h), style, if selected { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, move msg)
+    let row = v.open_row("row", ui.Box { w: .Fill, h: .Fill, gap: 9.0, align: .Center, pad: ui.Insets { left: 9.0, top: 0.0, right: 9.0, bottom: 0.0 } })
+    body(mut v)
+    v.end(move row)
+    v.end(move whole)
+}
+
+priv fn sidebar(mut v: ui.View<Msg>, k: Look, s: App, h: f32) {
+    let style = v.style(ui.Style { bg: .Some(k.side), pad: ui.Insets.all(8.0) })
+    v.col("sidebar", ui.Box { w: px(SIDEBAR_W), h: px(h), gap: 2.0, style }) { mut v =>
+        let unread = s.mail.unread()
+        side_row(mut v, k, "mail", if unread > 0 { "Mail, $unread unread" } else { "Mail" }, 32.0, s.place is .Mail, .Go { place: .Mail }) { mut v =>
+            icon(mut v, "icon", .Mail, 16.0, k.muted)
+            let text = plain(mut v, 13.0, k.text)
+            v.text_box("label", "Mail", .Fill, .Hug, text)
+            v.decorative()
+            if unread > 0 { badge(mut v, "unread", "$unread", k.accent); v.decorative() }
+        }
+        v.row("projects", ui.Box { w: .Fill, h: px(36.0), align: .Center, pad: ui.Insets { left: 9.0, top: 6.0, right: 0.0, bottom: 0.0 } }) { mut v =>
+            let small = v.style(ui.Style { font: ui.Font.sized(11.5, ui.FACE_MEDIUM), color: .Some(k.faint) })
+            v.text("title", "Projects", small)
+            v.space()
+            icon_button(mut v, k, "add-project", "Add a project", .Plus, .PickProject)
+        }
+        v.scroll("list", ui.Box { w: .Fill, h: px(h - 16.0 - 32.0 - 36.0 - 34.0 - 6.0), gap: 2.0 }) { mut v =>
+            for p in s.projects {
+                let selected = s.place is .Project && s.settings.active_project_id == .Some(p.id)
+                v.stack("project-${p.id}", ui.Box { w: .Fill, h: px(45.0) }) { mut v =>
+                    side_row(mut v, k, "open", "${p.name}, ${p.language.label()}", 45.0, selected, .Project { id: p.id }) { mut v =>
+                        language_badge(mut v, p.language)
+                        v.col("names", ui.Box { w: .Fill, gap: 1.0 }) { mut v =>
+                            let name = plain(mut v, 13.0, k.text)
+                            v.text_box("name", p.name, .Fill, px(17.0), name)
+                            v.decorative()
+                            let path = plain(mut v, 11.0, k.faint)
+                            v.text_box("path", home_relative(p.path, s.home), .Fill, px(15.0), path)
+                            v.decorative()
+                        }
+                        if selected { v.spacer("menu-room", px(24.0), .Fill) }
+                    }
+                    // Blood has no right click for a list, so the menu has a button...
+                    if selected {
+                        v.row("menu-row", ui.Box { w: .Fill, h: .Fill, align: .Center, pad: ui.Insets { left: 0.0, top: 0.0, right: 6.0, bottom: 0.0 } }) { mut v =>
+                            v.space()
+                            icon_button(mut v, k, "menu", "Menu for ${p.name}", .More, .Open { popup: .Project { id: p.id } })
+                        }
+                    }
+                }
+            }
+        }
+        side_row(mut v, k, "settings", "Settings", 32.0, false, .Ask { dialog: .Settings }) { mut v =>
+            icon(mut v, "icon", .Settings, 16.0, k.muted)
+            let text = plain(mut v, 13.0, k.text)
+            v.text_box("label", "Settings", .Fill, .Hug, text)
+            v.decorative()
+        }
+    }
+}
+
+/// Letters stand in for each language's logo, which are trademarks.
+priv fn language_badge(mut v: ui.View<Msg>, language: nexus.store.Language) {
+    let (letters, hue): (str, u32) = match language { .Php => ("php", 0x7a6ab8), .Rust => ("rs", 0xa8653a), .Go => ("go", 0x2f83a8) }
+    let style = v.style(ui.Style { font: ui.Font.aligned(9.5, ui.FACE_MONO, .Center), color: .Some(rgb(0xffffff)), bg: .Some(rgb(hue)), radius: 4.0, pad: ui.Insets { left: 0.0, top: 2.0, right: 0.0, bottom: 2.0 } })
+    v.text_box("language", letters, px(24.0), px(16.0), style)
+    v.decorative()
+}
+
+fn home_relative(path: str, home: str) -> str {
+    if home.is_empty() || !path.starts_with(home) { return path.clone() }
+    let rest = nexus.cut(path, home.len(), path.len())
+    if rest.starts_with("/") || rest.starts_with("\\") { "~$rest" } else { path.clone() }
+}
+
+/// One line of a menu.
+fn menu_item(mut v: ui.View<Msg>, k: Look, key: str, label: str, danger: bool, chosen: bool, move msg: Msg) {
+    let color = if danger { k.danger } else { k.text }
+    let style = v.style(ui.Style { font: ui.Font.sized(12.5, ui.FACE_REGULAR), color: .Some(color), bg: .Some(if chosen { k.selected } else { ui.Color.clear() }), hover_bg: .Some(k.selected), pressed_bg: .Some(k.selected), radius: 5.0, pad: ui.Insets { left: 9.0, top: 5.0, right: 9.0, bottom: 5.0 } })
+    v.button_box(key, label, .Fill, px(28.0), style, move msg)
+    if chosen { v.describe(ui.SELECTABLE | ui.SELECTED, "") }
+}
+
+/// A panel over the window. Pressing beside it closes it.
+@inline
+fn float(mut v: ui.View<Msg>, k: Look, key: str, x: f32, y: f32, w: f32, body: |mut ui.View<Msg>| -> ()) {
+    let cover = v.style(ui.Style { overlay: true, blocks_input: true, bg: .Some(ui.Color.clear()) })
+    let whole = v.open_stack(key, ui.Box { w: .Fill, h: .Fill, style: cover })
+    v.rect("beside", ui.Box { w: .Fill, h: .Fill, style: cover })
+    v.on_click(.Close)
+    v.decorative()
+    let place = v.open_col("place", ui.Box { w: .Fill, h: .Fill })
+    v.spacer("above", .Fill, px(y))
+    let across = v.open_row("across", ui.Box { w: .Fill, h: .Hug })
+    v.spacer("left", px(x), px(1.0))
+    let look = v.style(ui.Style { overlay: true, bg: .Some(k.raised), border_w: 1.0, border: .Some(k.border), radius: 8.0, pad: ui.Insets.all(5.0), shadow_blur: 18.0, shadow_dy: 6.0, shadow_alpha: 0.3 })
+    let panel = v.open_col("panel", ui.Box { w: px(w), h: .Hug, gap: 1.0, style: look })
+    v.key(.Escape, ui.Mods {}, .Close)
+    body(mut v)
+    v.end(move panel)
+    v.end(move across)
+    v.end(move place)
+    v.end(move whole)
+}
+
+priv fn popup(mut v: ui.View<Msg>, k: Look, s: App, x: f32, w: f32) {
+    let .Some(open) = s.popup else { return }
+    match open {
+        .Project { id } => {
+            let at = s.projects.find_index(|p| p.id == id) ?? 0
+            float(mut v, k, "project-menu", 40.0, 8.0 + 32.0 + 36.0 + 4.0 + (at + 1).to_f32() * 47.0, 200.0) { mut v =>
+                menu_item(mut v, k, "copy-path", "Copy path", false, false, .CopyPath { id })
+                menu_item(mut v, k, "reveal", "Show in file manager", false, false, .Reveal { id })
+                rule(mut v, k, "rule")
+                menu_item(mut v, k, "remove", "Remove from Nexus…", true, false, .Ask { dialog: .RemoveProject { id } })
+            }
+        }
+        .Sender => sender_menu(mut v, k, s, x + w)
+        .Connections => connections(mut v, k, s, x + w)
+        _ => {}
+    }
+}
+
+/// A dialog in the middle of the window.
+@inline
+fn modal(mut v: ui.View<Msg>, k: Look, key: str, title: str, w: f32, body: |mut ui.View<Msg>| -> ()) {
+    let scrim = v.style(ui.Style { overlay: true, blocks_input: true, bg: .Some(ui.Color.srgb(0u8, 0u8, 0u8, if k.dark { 0.55 } else { 0.3 })) })
+    let clear = v.style(ui.Style { bg: .Some(ui.Color.clear()) })
+    let whole = v.open_stack(key, ui.Box { w: .Fill, h: .Fill, style: scrim })
+    v.rect("beside", ui.Box { w: .Fill, h: .Fill, style: clear })
+    v.on_click(.Close)
+    v.decorative()
+    let center = v.open_col("center", ui.Box { w: .Fill, h: .Fill, justify: .Center })
+    let middle = v.open_row("middle", ui.Box { w: .Fill, h: .Hug, justify: .Center })
+    let look = v.style(ui.Style { overlay: true, blocks_input: true, bg: .Some(k.bg), border_w: 1.0, border: .Some(k.border), radius: 10.0, pad: ui.Insets.all(20.0) })
+    let panel = v.open_col("panel", ui.Box { w: px(w), h: .Hug, gap: 14.0, style: look })
+    v.describe_dialog()
+    v.key(.Escape, ui.Mods {}, .Close)
+    let heading = strong(mut v, 15.0, k.text)
+    v.text_box("title", title, .Fill, .Hug, heading)
+    body(mut v)
+    v.end(move panel)
+    v.end(move middle)
+    v.end(move center)
+    v.end(move whole)
+}
+
+priv fn confirm(mut v: ui.View<Msg>, k: Look, title: str, text: str, action: str) {
+    modal(mut v, k, "confirm", title, 420.0) { mut v =>
+        let style = plain(mut v, 13.0, k.muted)
+        v.text_box("text", text, .Fill, .Hug, style)
+        v.row("actions", ui.Box { w: .Fill, gap: 8.0, justify: .End }) { mut v =>
+            button(mut v, k, "cancel", "Cancel", .Quiet, .Close)
+            button(mut v, k, "do-it", action, .Danger, .Confirm)
+        }
+    }
+}
+
+priv fn dialog(mut v: ui.View<Msg>, k: Look, s: App, open: Dialog, w: f32, h: f32) {
+    match open {
+        .Settings => settings_dialog(mut v, k, s, h)
+        .History => history_dialog(mut v, k, s, h)
+        .RemoveProject { id } => {
+            let name = if s.project(id) is .Some(p) { p.name.clone() } else { "this project" }
+            confirm(mut v, k, "Remove $name?", "Nexus forgets the project, its saved code and its run history. The project's own files stay as they are.", "Remove")
+        }
+        .EmptyLog { path } => confirm(mut v, k, "Empty ${nexus.file_name(path)}?", "This deletes everything in the log file, not only what's shown here.", "Empty the log")
+        .DeleteMail => confirm(mut v, k, "Delete all mail?", "This deletes every message on the mail server, from all projects.", "Delete all")
+        .AddProject => path_dialog(mut v, k, s, "Add a Laravel project", "The project's folder", "Add")
+        .SaveFile { .. } => path_dialog(mut v, k, s, "Save a file", "Where to save it", "Save")
+    }
+}
+
+/// Blood has no file dialogs on Linux, so the path is typed.
+priv fn path_dialog(mut v: ui.View<Msg>, k: Look, s: App, title: str, label: str, action: str) {
+    modal(mut v, k, "path-dialog", title, 480.0) { mut v =>
+        input(mut v, k, "path", label, s.path, .Fill, |move text| .Path { text })
+        v.key(.Enter, ui.Mods {}, .UsePath)
+        v.row("actions", ui.Box { w: .Fill, gap: 8.0, justify: .End }) { mut v =>
+            button(mut v, k, "cancel", "Cancel", .Quiet, .Close)
+            button(mut v, k, "use-path", action, .Strong, .UsePath)
+        }
+    }
+}
+
+priv fn notices(mut v: ui.View<Msg>, k: Look, s: App, w: f32, h: f32) {
+    if s.notices.is_empty() { return }
+    let layer = v.style(ui.Style { overlay: true, blocks_input: false })
+    v.col("notices", ui.Box { w: .Fill, h: .Fill, gap: 8.0, justify: .End, style: layer, pad: ui.Insets.all(16.0) }) { mut v =>
+        for n in s.notices {
+            v.row("notice-${n.id}", ui.Box { w: .Fill, justify: .End }) { mut v =>
+                let card = v.style(ui.Style { overlay: true, bg: .Some(k.raised), border_w: 1.0, border: .Some(if n.failed { k.danger.with_alpha(0.6) } else { k.border }), radius: 8.0, pad: ui.Insets { left: 14.0, top: 10.0, right: 8.0, bottom: 10.0 } })
+                v.row("card", ui.Box { w: px(360.0), gap: 8.0, style: card }) { mut v =>
+                    v.col("words", ui.Box { w: .Fill, gap: 3.0 }) { mut v =>
+                        let title = strong(mut v, 12.5, if n.failed { k.danger } else { k.text })
+                        v.text_box("title", n.title, .Fill, .Hug, title)
+                        let text = plain(mut v, SMALL_PT, k.muted)
+                        if !n.text.is_empty() { v.text_box("text", n.text, .Fill, .Hug, text) }
+                    }
+                    icon_button(mut v, k, "close", "Close", .Close, .Forget { notice: n.id })
+                }
+            }
+        }
+    }
+}

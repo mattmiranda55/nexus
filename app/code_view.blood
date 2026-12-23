@@ -1,0 +1,165 @@
+/// Draws the code editor and hands it the keyboard.
+namespace nexus.app
+
+/// Room for the line numbers.
+const GUTTER: f32 = 52.0
+priv const ABOVE: f32 = 8.0
+
+fn code_view(mut v: ui.View<Msg>, k: Look, t: Tinker, char_w: f32, w: f32, h: f32) {
+    let code = t.code
+    let starts = line_starts(code.text)
+    let spans = highlight(code.text, t.language)
+    let total = starts.len().to_f32() * LINE_H + 2.0 * ABOVE
+    let at = bounded(code.top, total, h)
+    let columns = ((w - GUTTER) / char_w).to_u64()
+    let clip = v.style(ui.Style { clip_children: true, snap_children: true })
+    v.stack("editor", ui.Box { w: px(w), h: px(h), style: clip }) { mut v =>
+        let shown = window_on(starts.len(), LINE_H, if at > ABOVE { at - ABOVE } else { 0.0 }, h)
+        let within = if at > ABOVE { shown.within } else { at - ABOVE }
+        let list = ui.ListAt { first: shown.first, end: shown.end, anchor: shown.first, top: 0.0 - within, sticky: .None, count: shown.count }
+        v.list("rows", ui.Box { w: px(w), h: px(h), style: clip }, list) { mut v =>
+            for line in shown.first..shown.end {
+                let from = starts[line]
+                let to = if line + 1 < starts.len() { starts[line + 1] - 1 } else { code.text.len() }
+                code_line(mut v, k, code, spans, line, from, to, char_w, columns, w, t.focused)
+            }
+        }
+        if total > h { thumb(mut v, k, .Code, at, total, w, h) }
+    }
+    v.describe(0, code.text)
+    let (left, dragging) = (code.left, t.dragging)
+    v.on_input(|move e| {
+        let y = if e.y + at > ABOVE { e.y + at - ABOVE } else { 0.0 }
+        let line = (y / LINE_H).to_u64()
+        let x = if e.x > GUTTER { (e.x - GUTTER) / char_w + 0.5 } else { 0.0 }
+        let col = left + x.to_u64()
+        match e.kind {
+            .Down { button, clicks } => if button is .Left { .Send(.Point { line, col, clicks: clicks.to_u64(), extend: e.mods.shift }) } else { .Take }
+            .Move => if dragging { .Send(.Point { line, col, clicks: 1, extend: true }) } else { .Pass }
+            .Up { .. } | .Cancel => .Send(.Release)
+            .Wheel { dx, dy, precise } => {
+                let to = bounded(at + (if precise { dy } else { dy * 3.0 }), total, h)
+                let across = left.to_i64() + (dx / char_w).to_i64()
+                .Send(.Roll { pane: .Code, top: to, left: if across > 0 { across.to_u64() } else { 0 } })
+            }
+            .Text { text } => if text.is_empty() || text.byte(0) < 32 || text.byte(0) == 127 { .Pass } else { .Send(.Type { text: text.clone() }) }
+            .Key { key, .. } => key_msg(key, e.mods)
+            .Focus => .Send(.Focused { on: true })
+            .Blur => .Send(.Focused { on: false })
+            _ => .Pass
+        }
+    })
+}
+
+/// What a key does in the editor. Letters come as text, so only those with a modifier are here.
+fn key_msg(key: ui.KeyIn, mods: ui.Mods) -> ui.Reply<Msg> {
+    let shift = mods.shift
+    let word = mods.opt || (mods.cmd && !(std.os.target() is .MacOs))
+    match key {
+        .Enter => if mods.cmd { .Send(.Run) } else { .Send(.Edit { edit: .NewLine }) }
+        .Tab => .Send(.Edit { edit: if shift { .Outdent } else { .Indent } })
+        .Backspace => .Send(.Edit { edit: if word { .EraseWord } else { .Erase } })
+        .Delete => .Send(.Edit { edit: if word { .DeleteWord } else { .Delete } })
+        .Left => .Send(.Move { motion: if word { .WordLeft } else if mods.cmd { .Home } else { .Left }, extend: shift })
+        .Right => .Send(.Move { motion: if word { .WordRight } else if mods.cmd { .End } else { .Right }, extend: shift })
+        .Up => .Send(.Move { motion: if mods.cmd { .Top } else { .Up }, extend: shift })
+        .Down => .Send(.Move { motion: if mods.cmd { .Bottom } else { .Down }, extend: shift })
+        .PageUp => .Send(.Move { motion: .PageUp, extend: shift })
+        .PageDown => .Send(.Move { motion: .PageDown, extend: shift })
+        .Home => .Send(.Move { motion: if mods.cmd { .Top } else { .Home }, extend: shift })
+        .End => .Send(.Move { motion: if mods.cmd { .Bottom } else { .End }, extend: shift })
+        .Char { ch } => {
+            if !mods.cmd || mods.opt { return .Pass }
+            let letter = if ch >= 65 && ch <= 90 { ch + 32 } else { ch }
+            if letter == 97 { .Send(.Edit { edit: .SelectAll }) }
+            else if letter == 99 { .Send(.Edit { edit: .Copy }) }
+            else if letter == 120 { .Send(.Edit { edit: .Cut }) }
+            else if letter == 118 { .Send(.Edit { edit: .Paste }) }
+            else if letter == 122 { .Send(.Edit { edit: if shift { .Redo } else { .Undo } }) }
+            else if letter == 121 { .Send(.Edit { edit: .Redo }) }
+            else { .Pass }
+        }
+        _ => .Pass
+    }
+}
+
+priv fn code_line(mut v: ui.View<Msg>, k: Look, code: Code, spans: Vec<Span>, line: u64, from: u64, to: u64, char_w: f32, columns: u64, w: f32, focused: bool) {
+    let here = code.caret >= from && code.caret <= to
+    let row = v.style(ui.Style { bg: if here { .Some(k.hover) } else { .None } })
+    v.stack_ix(line, ui.Box { w: px(w), h: px(LINE_H), style: row }) { mut v =>
+        let a = if code.from() > from { code.from() } else { from }
+        let b = if code.to() < to { code.to() } else { to }
+        if code.from() < code.to() && code.from() <= to && code.to() > from {
+            let start = place(code, from, a, char_w)
+            let end = place(code, from, b, char_w) + (if code.to() > to { char_w / 2.0 } else { 0.0 })
+            if start < GUTTER { start = GUTTER }
+            let style = v.style(ui.Style { bg: .Some(k.accent.with_alpha(0.32)) })
+            v.row("selection", ui.Box { h: .Fill }) { mut v =>
+                v.spacer("before", px(start), .Fill)
+                v.rect("fill", ui.Box { w: px(end - start), h: .Fill, style })
+            }
+        }
+        v.row("text", ui.Box { w: px(w), h: px(LINE_H) }) { mut v =>
+            let number = v.style(ui.Style { font: ui.Font.aligned(SMALL_PT, ui.FACE_MONO, .Right), color: .Some(if here { k.muted } else { k.faint }), pad: ui.Insets { left: 0.0, top: 2.0, right: 14.0, bottom: 0.0 } })
+            v.text_box("number", "${line + 1}", px(GUTTER), px(LINE_H), number)
+            v.decorative()
+            runs(mut v, k, code, spans, from, to, char_w, columns)
+        }
+        let x = place(code, from, code.caret, char_w)
+        if here && focused && x >= GUTTER {
+            let caret = v.style(ui.Style { bg: .Some(k.text) })
+            v.row("caret", ui.Box { h: .Fill }) { mut v =>
+                v.spacer("before", px(x), .Fill)
+                v.rect("bar", ui.Box { w: px(1.5), h: .Fill, style: caret })
+            }
+        }
+    }
+}
+
+/// How far from the left a byte of a line is drawn.
+priv fn place(code: Code, from: u64, at: u64, char_w: f32) -> f32 {
+    GUTTER + (column(code.text, from, at).to_f32() - code.left.to_f32()) * char_w
+}
+
+/// The visible part of one line, a box for each colour.
+priv fn runs(mut v: ui.View<Msg>, k: Look, code: Code, spans: Vec<Span>, from: u64, to: u64, char_w: f32, columns: u64) {
+    let start = offset_at(code.text, from, code.left)
+    let end = offset_at(code.text, from, code.left + columns + 1)
+    if end > to { end = to }
+    let at = start
+    let next = spans.find_index(|s| s.to > start) ?? spans.len()
+    while at < end {
+        let stop = end
+        let ink = Ink.Plain
+        if next < spans.len() {
+            if spans[next].from > at {
+                if spans[next].from < stop { stop = spans[next].from }
+            } else {
+                ink = spans[next].ink
+                if spans[next].to < stop { stop = spans[next].to }
+                if spans[next].to <= stop { next += 1 }
+            }
+        }
+        let wide = (column(code.text, from, stop) - column(code.text, from, at)).to_f32() * char_w
+        let style = v.style(ui.Style { font: ui.Font.sized(CODE_PT, ui.FACE_MONO), color: .Some(k.ink(ink)), skip_text_measure: true, pad: ui.Insets { left: 0.0, top: 1.0, right: 0.0, bottom: 0.0 } })
+        v.text_box("run-$at", untabbed(nexus.cut(code.text, at, stop), column(code.text, from, at)), px(wide), px(LINE_H), style)
+        at = stop
+    }
+}
+
+/// Text with its tabs as the spaces they're drawn as.
+priv fn untabbed(text: str, col: u64) -> str {
+    if !text.contains("\t") { return text.clone() }
+    let out = ""
+    let reached = col
+    for ch in text.chars() {
+        if ch == 9 {
+            let to = (reached / TAB + 1) * TAB
+            while reached < to { out.push(" "); reached += 1 }
+        } else {
+            std.text.push_scalar(mut out, ch)
+            reached += 1
+        }
+    }
+    out
+}

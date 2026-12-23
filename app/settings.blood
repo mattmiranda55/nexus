@@ -1,0 +1,71 @@
+/// What Settings and Run history hold beyond the settings themselves.
+namespace nexus.app
+
+@derive(Copy, Eq, Show)
+enum Mailpit {
+    Absent,
+    Downloading,
+    Installed,
+    /// Changing its mode or deleting it.
+    Busy,
+}
+
+struct Form { php_path: str = "", mail_url: str = "", mailpit: Mailpit = .Absent }
+
+fn Form.of(settings: nexus.store.Settings) -> Form {
+    Form { php_path: settings.php_path.clone() ?? "", mail_url: settings.mail_url.clone() ?? "" }
+}
+
+/// A run in the history, with its time as the user's clock would say it.
+struct Past { id: i64, code: str, ok: bool, ms: i64, when: str }
+
+fn App.open_settings(mut s: App) {
+    let mailpit = s.form.mailpit
+    s.form = Form.of(s.settings)
+    s.form.mailpit = mailpit
+    if !(mailpit is .Downloading | .Busy) { s.jobs.push(.CheckMailpit) }
+}
+
+fn App.paths_changed(mut s: App) {
+    s.settings.php_path = filled(s.form.php_path)
+    s.settings.mail_url = filled(s.form.mail_url)
+    // Halfway through typing, neither is worth trying...
+    s.save_settings_at = .Some(s.now + SAVE_AFTER)
+}
+
+priv fn filled(text: str) -> Option<str> { if text.trim().is_empty() { .None } else { .Some(text.trim().clone()) } }
+
+fn App.open_history(mut s: App) {
+    s.history = []
+    s.history_loaded = false
+    if s.settings.active_project_id is .Some(id) { s.jobs.push(.History { id }) }
+}
+
+/// Puts code from the history in the editor, where undo brings back what it replaced.
+fn App.reuse(mut s: App, id: i64) {
+    let code: Option<str> = .None
+    for run in s.history { if run.id == id { code = .Some(run.code.clone()) } }
+    let .Some(text) = code else { return }
+    s.edit_code(|mut c| c.replace(text))
+    s.code_changed()
+    s.tab = .Tinker
+    s.focus_code = true
+    s.close()
+}
+
+/// The first line that says something: not blank, and not a comment.
+fn preview(code: str) -> str {
+    let lines: Vec<str> = []
+    for line in code.split("\n") {
+        let text = line.trim().clone()
+        if !text.is_empty() && text != "<?php" { lines.push(text) }
+    }
+    let first = if lines.is_empty() { "" } else { lines[0].clone() }
+    for line in lines {
+        if !line.starts_with("//") && !line.starts_with("/*") && !line.starts_with("*") && !line.starts_with("# ") {
+            first = line.clone()
+            break
+        }
+    }
+    if first.char_count() > 80 { "${nexus.shorten(first, 79)}…" } else { first }
+}

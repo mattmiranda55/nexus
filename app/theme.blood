@@ -1,0 +1,292 @@
+/// The look shared by every view: its colours, text styles and small controls.
+///
+/// Views take colours from `Look`, never from literals, so both themes work.
+namespace nexus.app
+
+const LINE_H: f32 = 20.0
+/// Code, logs and anything else that's read character by character.
+const CODE_PT: f32 = 13.0
+const SMALL_PT: f32 = 12.0
+const BAR_H: f32 = 44.0
+
+@derive(Copy, Eq)
+struct Look {
+    dark: bool,
+    bg: ui.Color,
+    side: ui.Color,
+    raised: ui.Color,
+    border: ui.Color,
+    hover: ui.Color,
+    selected: ui.Color,
+    text: ui.Color,
+    muted: ui.Color,
+    faint: ui.Color,
+    accent: ui.Color,
+    danger: ui.Color,
+    warning: ui.Color,
+    success: ui.Color,
+    info: ui.Color,
+    /// The one button that matters most, and its text.
+    strong: ui.Color,
+    on_strong: ui.Color,
+    keyword: ui.Color,
+    call: ui.Color,
+}
+
+priv fn rgb(hex: u32) -> ui.Color { ui.Color.from_rgb(hex, 1.0) }
+
+fn Look.of(theme: nexus.store.Theme) -> Look {
+    match theme {
+        .Dark => Look {
+            dark: true
+            bg: rgb(0x1c1d21), side: rgb(0x131417), raised: rgb(0x26272c), border: rgb(0x2d2e33)
+            hover: rgb(0x25262b), selected: rgb(0x2e3036)
+            text: rgb(0xe8e8ea), muted: rgb(0xa1a2a9), faint: rgb(0x73747c)
+            accent: rgb(0x6a9bf4), danger: rgb(0xf08080), warning: rgb(0xe3b341), success: rgb(0x7fc98a), info: rgb(0x79b8ff)
+            strong: rgb(0xececee), on_strong: rgb(0x18191c)
+            keyword: rgb(0xc792ea), call: rgb(0x82aaff)
+        }
+        .Light => Look {
+            dark: false
+            bg: rgb(0xffffff), side: rgb(0xf4f4f5), raised: rgb(0xf1f1f3), border: rgb(0xe1e1e4)
+            hover: rgb(0xececee), selected: rgb(0xe0e1e5)
+            text: rgb(0x1d1e21), muted: rgb(0x5f6068), faint: rgb(0x85868e)
+            accent: rgb(0x2f6fde), danger: rgb(0xc93434), warning: rgb(0x946200), success: rgb(0x22783a), info: rgb(0x1f66b8)
+            strong: rgb(0x232428), on_strong: rgb(0xffffff)
+            keyword: rgb(0x8a3ab9), call: rgb(0x2a5db0)
+        }
+    }
+}
+
+fn Look.theme(k: Look) -> ui.tokens.Theme { if k.dark { .Dark } else { .Light } }
+
+fn Look.ink(k: Look, ink: Ink) -> ui.Color {
+    match ink {
+        .Plain => k.text
+        .Keyword => k.keyword
+        .Call => k.call
+        .Type => k.info
+        .Text => k.success
+        .Number => k.warning
+        .Comment => k.faint
+        .Mark => k.muted
+    }
+}
+
+fn Look.level(k: Look, level: nexus.logs.Level) -> ui.Color {
+    match level {
+        .Trace | .Debug => k.faint
+        .Info | .Notice => k.info
+        .Warning => k.warning
+        _ => k.danger
+    }
+}
+
+fn px(pt: f32) -> ui.Sizing { .Fixed { pt: if pt > 0.0 { pt } else { 0.0 } } }
+
+fn plain(mut v: ui.View<Msg>, size: f32, color: ui.Color) -> ui.StyleId {
+    v.style(ui.Style { font: ui.Font.sized(size, ui.FACE_REGULAR), color: .Some(color) })
+}
+
+fn strong(mut v: ui.View<Msg>, size: f32, color: ui.Color) -> ui.StyleId {
+    v.style(ui.Style { font: ui.Font.sized(size, ui.FACE_SEMIBOLD), color: .Some(color) })
+}
+
+fn mono(mut v: ui.View<Msg>, size: f32, color: ui.Color) -> ui.StyleId {
+    v.style(ui.Style { font: ui.Font.sized(size, ui.FACE_MONO), color: .Some(color) })
+}
+
+fn muted(mut v: ui.View<Msg>, k: Look, key: str, text: str) {
+    let style = plain(mut v, SMALL_PT, k.muted)
+    v.text(key, text, style)
+}
+
+/// Something wider than a button's text that's pressed as a whole, such as a row of a list.
+///
+/// Blood only takes a closure with closures of its own where the callee is inlined and calls it
+/// directly, so everything here that has a body is `@inline` and opens its groups by hand.
+@inline
+fn press(mut v: ui.View<Msg>, key: str, label: str, w: ui.Sizing, h: ui.Sizing, style: ui.Style, flags: u8, move msg: Msg, body: |mut ui.View<Msg>| -> ()) {
+    let whole = open_press(mut v, key, label, w, h, style, flags, move msg)
+    body(mut v)
+    v.end(move whole)
+}
+
+/// `press` for what takes a body itself. Its caller ends the group.
+fn open_press(mut v: ui.View<Msg>, key: str, label: str, w: ui.Sizing, h: ui.Sizing, style: ui.Style, flags: u8, move msg: Msg) -> ui.Group {
+    let whole = v.open_stack(key, ui.Box { w, h })
+    let target = v.scope_id().child("action")
+    let action = v.style(ui.Style { font: ui.Font.sized(0.0, ui.FACE_REGULAR), focus_for: target, ..style })
+    v.button_box("action", label, .Fill, .Fill, action, move msg)
+    if flags != 0 { v.describe(flags, "") }
+    whole
+}
+
+@derive(Copy, Eq)
+enum Tone { Strong, Quiet, Danger, Bare }
+
+fn button(mut v: ui.View<Msg>, k: Look, key: str, label: str, tone: Tone, move msg: Msg) {
+    let (bg, over, color, line) = match tone {
+        .Strong => (k.strong, k.strong.with_alpha(0.86), k.on_strong, k.strong)
+        .Quiet => (k.raised, k.selected, k.text, k.border)
+        .Danger => (k.danger, k.danger.with_alpha(0.86), k.bg, k.danger)
+        .Bare => (ui.Color.clear(), k.hover, k.muted, ui.Color.clear())
+    }
+    let style = v.style(ui.Style {
+        font: ui.Font.aligned(12.5, ui.FACE_MEDIUM, .Center), color: .Some(color)
+        bg: .Some(bg), hover_bg: .Some(over), pressed_bg: .Some(over)
+        border_w: 1.0, border: .Some(line), radius: 6.0
+        pad: ui.Insets { left: 11.0, top: 4.0, right: 11.0, bottom: 4.0 }
+    })
+    v.button_box(key, label, .Hug, px(28.0), style, move msg)
+}
+
+/// A square button that only shows an icon. `label` is for screen readers.
+fn icon_button(mut v: ui.View<Msg>, k: Look, key: str, label: str, glyph: Glyph, move msg: Msg) {
+    let style = ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(k.hover), pressed_bg: .Some(k.selected), radius: 6.0 }
+    press(mut v, key, label, px(28.0), px(28.0), style, 0, move msg) { mut v =>
+        v.col("glyph", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets.all(6.0) }) { mut v =>
+            icon(mut v, "icon", glyph, 16.0, k.muted)
+        }
+    }
+}
+
+/// One of a few choices that are all in sight.
+@inline
+fn choices(mut v: ui.View<Msg>, k: Look, key: str, labels: Vec<str>, selected: Option<u64>, pick: |u64| -> Msg) {
+    let frame = v.style(ui.Style { bg: .Some(k.raised), radius: 7.0, pad: ui.Insets.all(2.0) })
+    let row = v.open_row(key, ui.Box { w: .Hug, h: .Hug, gap: 2.0, style: frame })
+    for i in 0..labels.len() {
+        let on = selected == .Some(i)
+        let style = v.style(ui.Style {
+            font: ui.Font.aligned(12.0, ui.FACE_MEDIUM, .Center), color: .Some(if on { k.text } else { k.muted })
+            bg: .Some(if on { k.bg } else { ui.Color.clear() }), hover_bg: .Some(if on { k.bg } else { k.selected })
+            pressed_bg: .Some(k.bg), radius: 5.0
+            pad: ui.Insets { left: 11.0, top: 3.0, right: 11.0, bottom: 3.0 }
+        })
+        v.button_box(labels[i], labels[i], .Hug, px(24.0), style, pick(i))
+        v.describe(if on { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, "")
+    }
+    v.end(move row)
+}
+
+fn badge(mut v: ui.View<Msg>, key: str, text: str, color: ui.Color) {
+    let style = v.style(ui.Style {
+        font: ui.Font.aligned(11.0, ui.FACE_MEDIUM, .Center), color: .Some(color), bg: .Some(color.with_alpha(0.15))
+        corners: .Capsule, pad: ui.Insets { left: 8.0, top: 2.0, right: 8.0, bottom: 2.0 }
+    })
+    v.text_box(key, text, .Hug, px(18.0), style)
+}
+
+fn input(mut v: ui.View<Msg>, k: Look, key: str, label: str, value: str, w: ui.Sizing, send: |move str| -> Msg) {
+    let style = v.style(ui.Style {
+        font: ui.Font.sized(12.5, ui.FACE_REGULAR), color: .Some(k.text), bg: .Some(k.bg)
+        border_w: 1.0, border: .Some(k.border), radius: 6.0
+        pad: ui.Insets { left: 9.0, top: 4.0, right: 9.0, bottom: 4.0 }
+    })
+    v.field(key, label, value, ui.FieldSpec { w, h: px(28.0), style }, send)
+}
+
+fn rule(mut v: ui.View<Msg>, k: Look, key: str) {
+    let style = v.style(ui.Style { bg: .Some(k.border) })
+    v.rect(key, ui.Box { w: .Fill, h: px(1.0), style })
+}
+
+fn upright(mut v: ui.View<Msg>, k: Look, key: str) {
+    let style = v.style(ui.Style { bg: .Some(k.border) })
+    v.rect(key, ui.Box { w: px(1.0), h: .Fill, style })
+}
+
+/// A row across the top or bottom of a pane.
+@inline
+fn bar(mut v: ui.View<Msg>, key: str, h: f32, body: |mut ui.View<Msg>| -> ()) {
+    let row = v.open_row(key, ui.Box { w: .Fill, h: px(h), gap: 8.0, align: .Center, pad: ui.Insets { left: 12.0, top: 0.0, right: 12.0, bottom: 0.0 } })
+    body(mut v)
+    v.end(move row)
+}
+
+/// A view with nothing to show yet: what's missing, and what to do about it.
+@inline
+fn blank(mut v: ui.View<Msg>, k: Look, glyph: Glyph, title: str, hint: str, actions: |mut ui.View<Msg>| -> ()) {
+    let whole = v.open_col("blank", ui.Box { w: .Fill, h: .Fill, justify: .Center, pad: ui.Insets.all(24.0), gap: 8.0 })
+    blank_words(mut v, k, glyph, title, hint)
+    let row = v.open_row("actions", ui.Box { justify: .Center, gap: 8.0, pad: ui.Insets { left: 0.0, top: 6.0, right: 0.0, bottom: 0.0 } })
+    actions(mut v)
+    v.end(move row)
+    v.end(move whole)
+}
+
+priv fn blank_words(mut v: ui.View<Msg>, k: Look, glyph: Glyph, title: str, hint: str) {
+    v.row("glyph", ui.Box { justify: .Center }) { mut v => icon(mut v, "icon", glyph, 20.0, k.faint) }
+    let heading = v.style(ui.Style { font: ui.Font.aligned(14.0, ui.FACE_MEDIUM, .Center), color: .Some(k.text) })
+    v.text_box("title", title, .Fill, .Hug, heading)
+    let small = v.style(ui.Style { font: ui.Font.aligned(12.5, ui.FACE_REGULAR, .Center), color: .Some(k.muted) })
+    v.row("hint-row", ui.Box { justify: .Center }) { mut v =>
+        v.col("hint-box", ui.Box { w: .Fill, max_w: 400.0 }) { mut v => v.text_box("hint", hint, .Fill, .Hug, small) }
+    }
+}
+
+/// How far a pane can scroll, kept inside its content.
+fn bounded(top: f32, total: f32, shown: f32) -> f32 {
+    let most = if total > shown { total - shown } else { 0.0 }
+    if top < 0.0 { 0.0 } else if top > most { most } else { top }
+}
+
+/// The rows of a pane that show, of `count`: those from `first` up to `end`, `within` being how
+/// much of the first is above the pane.
+@derive(Copy)
+struct Window { first: u64, end: u64, within: f32, count: u64 }
+
+/// The window on rows that are all as tall, below some room at the top.
+fn window_on(count: u64, row_h: f32, top: f32, h: f32) -> Window {
+    if count == 0 { return Window { first: 0, end: 0, within: 0.0, count } }
+    let first = (top / row_h).to_u64()
+    if first >= count { first = count - 1 }
+    let end = first + (h / row_h).to_u64() + 2
+    Window { first, end: if end > count { count } else { end }, within: top - first.to_f32() * row_h, count }
+}
+
+/// A pane that draws only the rows that show. `body` draws those of the window, in order.
+@inline
+fn rolled(mut v: ui.View<Msg>, k: Look, key: str, pane: Pane, at: f32, total: f32, w: f32, h: f32, shown: Window, body: |mut ui.View<Msg>| -> ()) {
+    let clip = v.style(ui.Style { clip_children: true, snap_children: true })
+    let whole = v.open_stack(key, ui.Box { w: px(w), h: px(h), style: clip })
+    let list = ui.ListAt { first: shown.first, end: shown.end, anchor: shown.first, top: 0.0 - shown.within, sticky: .None, count: shown.count }
+    let rows = v.open_list("rows", ui.Box { w: px(w), h: px(h), style: clip }, list)
+    body(mut v)
+    v.end(move rows)
+    if total > h { thumb(mut v, k, pane, at, total, w, h) }
+    v.end(move whole)
+    v.on_input(|move e| match e.kind {
+        .Wheel { dy, precise, .. } => {
+            let to = bounded(at + (if precise { dy } else { dy * 3.0 }), total, h)
+            .Send(.Roll { pane, top: to, left: if to + h >= total - 1.0 { 1 } else { 0 } })
+        }
+        _ => .Pass
+    })
+}
+
+fn thumb(mut v: ui.View<Msg>, k: Look, pane: Pane, at: f32, total: f32, w: f32, h: f32) {
+    let long = if h * h / total > 28.0 { h * h / total } else { 28.0 }
+    let y = at / (total - h) * (h - long)
+    let track = v.style(ui.Style { bg: .Some(ui.Color.clear()) })
+    v.row("scroll-bar", ui.Box { w: px(w), h: px(h) }) { mut v =>
+        v.spacer("left", .Fill, .Fill)
+        v.col("track", ui.Box { w: px(12.0), h: .Fill, style: track, pad: ui.Insets { left: 3.0, top: 0.0, right: 3.0, bottom: 0.0 } }) { mut v =>
+            v.spacer("above", .Fill, px(y))
+            let style = v.style(ui.Style { bg: .Some(k.faint.with_alpha(0.45)), corners: .Capsule })
+            v.rect("thumb", ui.Box { w: .Fill, h: px(long), style })
+        }
+        v.on_drag(|d| {
+            let to = bounded((d.y - d.rect.y - long / 2.0) / (h - long) * (total - h), total, h)
+            .Some(.Roll { pane, top: to, left: if to + h >= total - 1.0 { 1 } else { 0 } })
+        })
+    }
+}
+
+/// A line that's dragged to share space between two panes, which start at `from` in the window.
+fn divider(mut v: ui.View<Msg>, k: Look, key: str, pane: Pane, upright: bool, from: f32, whole: f32) {
+    let style = v.style(ui.Style { bg: .Some(k.border), hover_bg: .Some(k.accent) })
+    v.rect(key, ui.Box { w: if upright { px(3.0) } else { .Fill }, h: if upright { .Fill } else { px(3.0) }, style })
+    v.on_drag(|d| .Some(.Split { pane, share: ((if upright { d.x } else { d.y }) - from) / whole }))
+}

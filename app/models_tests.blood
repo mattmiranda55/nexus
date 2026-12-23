@@ -1,0 +1,147 @@
+namespace nexus.app
+
+priv fn code(text: str, at: u64) -> Code {
+    let c = Code.new(text, "    ")
+    c.caret = at
+    c.anchor = at
+    c
+}
+
+test "brackets and quotes come in pairs" {
+    let c = code("", 0)
+    c.type_text("(")
+    assert c.text == "()" && c.caret == 1
+    c.type_text("'")
+    c.type_text("a")
+    c.type_text("'")
+    c.type_text(")")
+    assert c.text == "('a')" && c.caret == 5
+    c.erase(true, false)
+    assert c.text == "('a'"
+
+    let pair = code("x()", 2)
+    pair.erase(true, false)
+    assert pair.text == "x"
+
+    let word = code("don", 3)
+    word.type_text("'")
+    assert word.text == "don'"
+
+    let around = code("name", 0)
+    around.select_all()
+    around.type_text("\"")
+    assert around.text == "\"name\"" && around.selected() == "name"
+}
+
+test "a new line keeps the indent, and goes further in after a bracket" {
+    let c = code("    if (x) {}", 12)
+    c.new_line()
+    assert c.text == "    if (x) {\n        \n    }" && c.caret == 21
+    let plain = code("  a", 3)
+    plain.new_line()
+    assert plain.text == "  a\n  "
+}
+
+test "typing a word undoes in one step" {
+    let c = code("", 0)
+    for letter in ["a", "b", "c"] { c.type_text(letter) }
+    c.insert("!")
+    assert c.text == "abc!"
+    assert c.undo() && c.text == "abc"
+    assert c.undo() && c.text == ""
+    assert !c.undo()
+    assert c.redo() && c.redo() && c.text == "abc!"
+    c.replace("other")
+    assert c.undo() && c.text == "abc!"
+}
+
+test "the caret moves by characters, words and lines" {
+    let c = code("héllo wörld\nab\nlonger", 0)
+    c.go(.Right, false, 1)
+    c.go(.Right, false, 1)
+    assert c.caret == 3
+    c.go(.WordRight, true, 1)
+    assert c.selected() == "llo"
+    c.go(.End, false, 1)
+    c.go(.Down, false, 1)
+    assert c.caret == 16
+    c.go(.Down, false, 1)
+    assert c.caret == c.text.len()
+    c.go(.Top, false, 1)
+    assert c.caret == 0
+    c.point(1, 1, 2, false)
+    assert c.selected() == "ab"
+}
+
+test "tab moves the selected lines in and out" {
+    let c = code("a\n\nb", 0)
+    c.select_all()
+    c.shift_lines(false)
+    assert c.text == "    a\n\n    b"
+    c.select_all()
+    c.shift_lines(true)
+    assert c.text == "a\n\nb"
+}
+
+test "words, strings and comments are told apart" {
+    let text = "return User::find($$id, 'a\\'b'); // x"
+    let inks = [(nexus.cut(text, s.from, s.to), s.ink) for s in highlight(text, .Php)]
+    assert inks.contains(("return", Ink.Keyword))
+    assert inks.contains(("User", Ink.Type))
+    assert inks.contains(("find", Ink.Call))
+    assert inks.contains(("'a\\'b'", Ink.Text))
+    assert inks.contains(("// x", Ink.Comment))
+    assert highlight("&'a str", .Rust).any(|s| s.ink is .Text) == false
+}
+
+priv fn grid() -> Grid {
+    Grid.new(nexus.tinker.Table {
+        columns: ["id", "name"]
+        rows: [
+            [.{ kind: .Number, text: "10" }, .{ kind: .String, text: "Ada \"L\"" }]
+            [.{ kind: .Number, text: "9" }, .{}]
+            [.{ kind: .Number, text: "2" }, .{ kind: .String, text: "item 10" }]
+            [.{ kind: .Number, text: "1" }, .{ kind: .String, text: "item 9, new" }]
+        ]
+        count: 4
+    })
+}
+
+priv fn sorted_by(column: u64, down: bool) -> Vec<u64> {
+    let g = grid()
+    g.sort = .Some(.{ column, down })
+    g.arrange()
+    g.order.clone()
+}
+
+test "numbers sort as numbers and nulls go last both ways" {
+    assert sorted_by(0, false) == [3, 2, 1, 0]
+    assert sorted_by(0, true) == [0, 1, 2, 3]
+    assert sorted_by(1, false) == [0, 3, 2, 1]
+    assert sorted_by(1, true) == [2, 3, 0, 1]
+}
+
+test "exports hold what the filter left" {
+    let g = grid()
+    g.filter = "ITEM"
+    g.arrange()
+    assert g.csv() == "id,name\r\n2,item 10\r\n1,\"item 9, new\"\r\n"
+    assert g.json() == "[\n  {\n    \"id\": 2,\n    \"name\": \"item 10\"\n  },\n  {\n    \"id\": 1,\n    \"name\": \"item 9, new\"\n  }\n]"
+    assert g.tally() == "2 of 4 rows"
+    assert csv_cell("Ada \"L\"") == "\"Ada \"\"L\"\"\""
+}
+
+test "literals and spacing don't change a shape" {
+    assert shape("select *\n from users  where id = 42 and name = 'O 1'") == "select * from users where id = ? and name = ?"
+    assert shape("select * from t where a = $$1") == "select * from t where a = ?"
+    assert shape("select * from table2") == "select * from table2"
+}
+
+test "a shape is suspect after three" {
+    let queries: Vec<nexus.tinker.Query> = [nexus.tinker.Query { sql: "select * from posts where user_id = $id" } for id in 0..4u64]
+    queries.push(nexus.tinker.Query { sql: "select * from users" })
+    assert repeats(queries) == [4, 4, 4, 4, 1]
+    assert suspects(queries) == [Suspect { shape: "select * from posts where user_id = ?", count: 4 }]
+    queries.drop_front(1)
+    assert suspects(queries).is_empty()
+}

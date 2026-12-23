@@ -1,0 +1,181 @@
+/// Opens the window and keeps it going: it draws `App`, hands its jobs to the worker threads and
+/// gives it their answers.
+namespace nexus.app
+
+@derive(Copy, Eq, Show)
+enum Win { Main }
+
+/// The editor, to give it the keyboard.
+fn editor_id() -> ui.Id {
+    let id = ui.Id.root()
+    for name in ["window", "app", "main", "tinker", "editor-pane", "editor"] { id = id.child(name) }
+    id
+}
+
+fn update(mut s: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
+    s.on(move msg)
+    if s.focus_code && s.place is .Project && s.tab is .Tinker {
+        cmds.focus(editor_id())
+        s.focus_code = false
+    }
+}
+
+/// Runs the window until it's closed, and returns the exit code.
+fn open(m: nexus.Machine) -> u8
+    needs {
+        std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Process, std.sys.Stdio
+        std.tasks.Tasks, http.HostLookup, http.Client, ui.WindowHost, ui.desktop.Host
+    }
+{
+    try { nexus.console.ready(m)? } catch { e => return refuse(e.reason) }
+    let start = try {
+        provide { sql.sqlite.Open(m.database(), .{}) } { (nexus.store.settings()?, nexus.store.projects()?) }
+    } catch { e => return refuse(nexus.store.explain(e)) }
+    let app = App.open(start.0, start.1, m.home ?? "", std.sys.Clock.now())
+
+    let saves = std.sync.Channel.unbounded<Job>()
+    let tasks = std.sync.Channel.unbounded<Job>()
+    let code = std.sync.Channel.unbounded<Job>()
+    let replies = std.sync.Channel.unbounded<Reply>()
+    let wanted = std.sync.Mutex.new(Wanted {})
+    scope {
+        // One thread for what's saved, so that it's saved in order. A run waits for its project...
+        let a = fork { work(saves, replies, wanted, m) }
+        let b = fork { work(tasks, replies, wanted, m) }
+        let c = fork { work(tasks, replies, wanted, m) }
+        let d = fork { work(code, replies, wanted, m) }
+        let e = fork { work(code, replies, wanted, m) }
+        let f = fork { work(code, replies, wanted, m) }
+        let g = fork { follow(replies, wanted) }
+        let h = fork { listen(replies, wanted) }
+        let i = fork { serve(replies, wanted, m) }
+        turn(mut app, saves, tasks, code, replies, wanted)
+        app.finish()
+        send(mut app, saves, tasks, code)
+        stop(wanted)
+        saves.close()
+        tasks.close()
+        code.close()
+        std.tasks.Task.join_ok(move a)
+        std.tasks.Task.join_ok(move b)
+        std.tasks.Task.join_ok(move c)
+        std.tasks.Task.join_ok(move d)
+        std.tasks.Task.join_ok(move e)
+        std.tasks.Task.join_ok(move f)
+        std.tasks.Task.join_ok(move g)
+        std.tasks.Task.join_ok(move h)
+        std.tasks.Task.join_ok(move i)
+    }
+    replies.close()
+    saves.release()
+    tasks.release()
+    code.release()
+    replies.release()
+    let _ = wanted.into_inner()
+    0
+}
+
+priv fn refuse(reason: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("Nexus couldn't start: $reason")
+    1
+}
+
+priv fn stop(w: std.sync.Mutex<Wanted>) { w.with { mut s => s.quit = true } }
+
+/// Sends the jobs that are waiting to the threads that do them.
+fn send(mut s: App, saves: std.sync.Channel<Job>, tasks: std.sync.Channel<Job>, code: std.sync.Channel<Job>) {
+    let jobs = std.mem.take(mut s.jobs)
+    for job in move jobs {
+        let to: u8 = match job {
+            .Activate { .. } | .AddProject { .. } | .RemoveProject { .. } | .SaveCode { .. } | .SaveSettings { .. } | .Record { .. } | .History { .. } | .ClearHistory { .. } => 0
+            .Run { .. } => 1
+            _ => 2
+        }
+        let _ = if to == 0 { saves.send(move job) } else if to == 1 { code.send(move job) } else { tasks.send(move job) }
+    }
+}
+
+priv fn want(w: std.sync.Mutex<Wanted>, runs: Vec<u64>, log: u64, folder: str, mail: Option<nexus.mail.Server>) {
+    w.with { mut s =>
+        s.runs = runs.clone()
+        s.log = log
+        s.folder = folder.clone()
+        s.mail = mail.clone()
+    }
+}
+
+priv fn shell(s: App, mut sh: ui.app.Shell<Win, Msg>) {
+    let title = if s.place is .Mail { "Mail - Nexus" } else if s.active() is .Some(p) { "${p.name} - Nexus" } else { "Nexus" }
+    sh.window_with(.Main, title, ui.app.WindowSpec {
+        kind: .Standard { initial_size: ui.app.Size.new(1180.0, 760.0), min: .Some(ui.app.Size.new(760.0, 480.0)) }
+        theme: if s.settings.theme is .Dark { .Dark } else { .Light }
+        capacity: 4096
+    })
+}
+
+/// The window's own loop.
+priv fn turn(mut s: App, saves: std.sync.Channel<Job>, tasks: std.sync.Channel<Job>, code: std.sync.Channel<Job>, replies: std.sync.Channel<Reply>, wanted: std.sync.Mutex<Wanted>)
+    needs { std.sys.Clock, ui.WindowHost, ui.desktop.Host }
+{
+    let r = ui.app.Runner.open<Win, Msg>()
+    defer r.close()
+    while r.next(mut s, |s, mut sh| shell(s, mut sh), |_w, s, mut v| draw(s, mut v), |mut s, move msg, mut cmds| update(mut s, move msg, mut cmds)) {
+        let before = (s.notices.len(), s.focused, s.width, s.height)
+        s.tick(std.sys.Clock.now())
+        if r.window(.Main) is .Some(info) {
+            s.focused = info.focused
+            s.width = info.w
+            s.height = info.h
+        }
+        let changed = before != (s.notices.len(), s.focused, s.width, s.height)
+        loop {
+            let reply = (try_reply(replies)) ?? break
+            s.got(move reply)
+            changed = true
+        }
+        if ask(mut s, r.window_handle(.Main)) { changed = true }
+        if s.focus_code { let _ = r.send(mut s, .Main, .Settle, |mut s, move msg, mut cmds| update(mut s, move msg, mut cmds)) }
+        let folder = if s.active() is .Some(p) { p.path.clone() } else { "" }
+        want(wanted, s.wanted_runs(), s.logs.serial, folder, s.mail.server())
+        let busy = !s.jobs.is_empty() || !s.wanted_runs().is_empty()
+        send(mut s, saves, tasks, code)
+        if changed { r.invalidate(.Main) }
+        // Nothing can wake the window from another thread, so it looks for answers itself...
+        r.set_idle_wait_ms(if changed || busy { 16 } else if s.focused { 50 } else { 200 })
+    }
+}
+
+priv fn try_reply(replies: std.sync.Channel<Reply>) -> Option<Reply> { (try_recv_ok(replies)) }
+
+priv fn try_recv_ok(replies: std.sync.Channel<Reply>) -> Option<Reply> {
+    match move replies.try_recv() { .Ok(reply) => .Some(move reply), .Err(_) => .None }
+}
+
+/// Does what only the window's thread can, and returns whether anything changed.
+priv fn ask(mut s: App, handle: u64) -> bool needs { ui.WindowHost, ui.desktop.Host } {
+    if (try ui.desktop.poll_notification_click()).ok() is .Some(clicked) && clicked is .Some(id) { s.clicked(id) }
+    if s.asks.is_empty() { return false }
+    let asks = std.mem.take(mut s.asks)
+    for one in move asks {
+        match one {
+            .Copy { text } => if ui.engine.host_clipboard_write(handle, text) { s.notice(false, "Copied", "") } else { s.fail_with("Nothing was copied", "The clipboard didn't take it.") }
+            .Paste => if ui.engine.host_clipboard_read(handle) is .Some(text) { s.pasted(text) }
+            .Url { url } => s.jobs.push(.OpenUrl { url })
+            .Reveal { path } => if (try ui.desktop.reveal_file(path)) is .Err(_) { s.jobs.push(.OpenFolder { path }) }
+            // Where there are no notifications, the window still shows what's new when it's opened...
+            .Notify { id, title, body } => { let _ = try ui.desktop.notify(ui.desktop.Notification { title, body, identifier: .Some(id) }) }
+            .PickProject => {
+                let picked = try ui.desktop.open_files(ui.desktop.OpenFileOptions { title: .Some("Choose a Laravel project"), can_choose_files: false, can_choose_directories: true })
+                match picked {
+                    .Ok(paths) => if paths is .Some(all) && !all.is_empty() { s.picked(.Some(all[0].clone())) }
+                    .Err(_) => s.type_path(.None)
+                }
+            }
+            .PickFile { name } => {
+                let picked = try ui.desktop.save_file(ui.desktop.SaveFileOptions { default_name: .Some(name.clone()) })
+                match picked { .Ok(path) => s.picked(path), .Err(_) => s.type_path(.Some(name)) }
+            }
+        }
+    }
+    true
+}

@@ -1,0 +1,150 @@
+/// The inbox: the messages, the one that's open, and which project sent which.
+namespace nexus.app
+
+/// More at once are announced together.
+priv const ANNOUNCED: u64 = 3
+const OPEN_FAILED: str = "The message didn't open"
+
+/// A message in the list, with its time as the user's clock would say it.
+struct Listed { summary: nexus.mail.Summary, when: str }
+
+/// Whose mail the list shows.
+@derive(Copy, Eq, Show)
+enum Sender {
+    Anyone,
+    Project { id: i64 },
+    /// Addresses that no project, or more than one, sends from.
+    Others,
+}
+
+@derive(Copy, Eq, Show)
+enum Body { Html, Text, Source }
+
+struct Opened {
+    id: str,
+    /// `None` while it loads.
+    message: Option<nexus.mail.Message> = .None,
+    markdown: str = "",
+    when: str = "",
+}
+
+/// How a project sends its mail, and as whom.
+struct Link { project: i64, wiring: Option<nexus.mail.Wiring> = .None, sender: Option<str> = .None }
+
+struct Inbox {
+    /// `None` until the first look for a server has ended.
+    found: Option<nexus.mail.Found> = .None,
+    messages: Vec<Listed> = [],
+    /// Every message seen so far, to tell which are new. `None` before the first list.
+    known: Option<Vec<str>> = .None,
+    /// The messages on screen, by position.
+    rows: Vec<u64> = [],
+    search: str = "",
+    sender: Sender = .Anyone,
+    opened: Option<Opened> = .None,
+    body: Body = .Html,
+    links: Vec<Link> = [],
+    share: f32 = 0.36,
+    top: f32 = 0.0,
+    message_top: f32 = 0.0,
+}
+
+fn Inbox.server(m: Inbox) -> Option<nexus.mail.Server> { m.found?.active.clone() }
+
+fn Inbox.servers(m: Inbox) -> Vec<nexus.mail.Server> { if m.found is .Some(f) { f.all.clone() } else { [] } }
+
+fn Inbox.unread(m: Inbox) -> u64 { m.messages.count(|l| !l.summary.read) }
+
+/// The project that sends as this address, when exactly one does. A shared default can't tell
+/// projects apart, and a wrong tag is worse than none.
+fn Inbox.project_for(m: Inbox, address: str) -> Option<i64> {
+    let only: Option<i64> = .None
+    for link in m.links {
+        if link.sender is .Some(sender) && sender.eq_ignore_ascii_case(address) {
+            if only is .Some(_) { return .None }
+            only = .Some(link.project)
+        }
+    }
+    only
+}
+
+fn Inbox.refresh(mut m: Inbox) {
+    let rows: Vec<u64> = []
+    for i in 0..m.messages.len() {
+        let project = m.project_for(m.messages[i].summary.from.address)
+        let from = match m.sender {
+            .Anyone => true
+            .Project { id } => project == .Some(id)
+            .Others => project is .None
+        }
+        if from && m.messages[i].summary.matches(m.search) { rows.push(i) }
+    }
+    m.rows = rows
+}
+
+/// Shows a new list and returns the unread messages that weren't in any before it.
+fn Inbox.receive(mut m: Inbox, messages: Vec<Listed>) -> Vec<nexus.mail.Summary> {
+    let arrived: Vec<nexus.mail.Summary> = []
+    let known: Vec<str> = m.known.clone() ?? []
+    let first = m.known is .None
+    for l in messages {
+        if known.contains(l.summary.id) { continue }
+        if !first && !l.summary.read { arrived.push(l.summary.clone()) }
+        known.push(l.summary.id.clone())
+    }
+    m.known = .Some(known)
+    m.messages = messages.clone()
+    m.refresh()
+    arrived
+}
+
+fn App.found_mail(mut s: App, found: nexus.mail.Found) {
+    s.look_at = .Some(s.now + LOOK_AGAIN)
+    let changed = s.mail.found is .None || s.mail.server() != found.active
+    s.mail.found = .Some(found.clone())
+    if !changed { return }
+    s.mail.messages = []
+    s.mail.rows = []
+    s.mail.known = .None
+    s.mail.opened = .None
+    s.check_wiring()
+    if s.mail.server() is .Some(server) { s.jobs.push(.ListMail { server }) }
+}
+
+fn App.announce(mut s: App, arrived: Vec<nexus.mail.Summary>) {
+    if !s.settings.notify_mail { return }
+    if arrived.len() > ANNOUNCED { s.post("mail", "${arrived.len()} new messages", ""); return }
+    for m in arrived { s.post("mail-${m.id}", subject(m.subject), "From ${m.from.short()}") }
+}
+
+fn App.open_message(mut s: App, id: str) {
+    let .Some(server) = s.mail.server() else { return }
+    s.mail.opened = .Some(Opened { id: id.clone() })
+    s.mail.message_top = 0.0
+    for i in 0..s.mail.messages.len() { if s.mail.messages[i].summary.id == id { s.mail.messages[i].summary.read = true } }
+    s.jobs.push(.OpenMail { server, id: id.clone() })
+}
+
+fn App.got_message(mut s: App, id: str, message: nexus.mail.Message, markdown: str, when: str) {
+    // Another may have been opened meanwhile...
+    if !(s.mail.opened is .Some(o) && o.id == id) { return }
+    s.mail.body = if message.html is .Some(_) { .Html } else { .Text }
+    s.mail.opened = .Some(Opened { id: id.clone(), message: .Some(message.clone()), markdown: markdown.clone(), when: when.clone() })
+}
+
+fn App.save_attachment(mut s: App, index: u64) {
+    let found: Option<nexus.mail.Attachment> = .None
+    if s.mail.opened is .Some(o) && o.message is .Some(m) && index < m.attachments.len() { found = .Some(m.attachments[index].clone()) }
+    if found is .Some(a) { s.save_as(a.file_name(), a.bytes) }
+}
+
+/// Reads every project's `.env` for how it sends mail.
+fn App.check_wiring(mut s: App) { s.jobs.push(.CheckWiring { projects: s.projects.clone(), server: s.mail.server() }) }
+
+fn subject(text: str) -> str { if text.trim().is_empty() { "(no subject)" } else { text.clone() } }
+
+fn file_size(bytes: u64) -> str {
+    if bytes < 1024 { return "$bytes B" }
+    let kb = bytes.to_f64() / 1024.0
+    if kb < 1024.0 { "${decimals(kb, 1)} KB" } else { "${decimals(kb / 1024.0, 1)} MB" }
+}

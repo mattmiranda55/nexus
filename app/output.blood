@@ -1,0 +1,286 @@
+/// Tinker's two panes: the code with its run bar, and what the last run returned.
+namespace nexus.app
+
+fn View.label(view: View, r: Shown) -> str {
+    match view { .Table => "Table", .Tree => "Tree", .Sql => "SQL ${r.queries.len()}", .Raw => "Raw" }
+}
+
+/// The room the editor and the result have, in points.
+struct Panes { code_w: f32, code_h: f32, out_w: f32, out_h: f32 }
+
+fn panes(share: f32, beside: bool, w: f32, h: f32) -> Panes {
+    if beside {
+        let left = (w * share).to_u64().to_f32()
+        return Panes { code_w: left, code_h: h - BAR_H - 1.0, out_w: w - left - 3.0, out_h: h }
+    }
+    let above = (h * share).to_u64().to_f32()
+    Panes { code_w: w, code_h: above - BAR_H - 1.0, out_w: w, out_h: h - above - 3.0 }
+}
+
+fn tinker_view(mut v: ui.View<Msg>, k: Look, s: App, i: u64, x: f32, w: f32, h: f32) {
+    let beside = s.settings.side_by_side
+    let room = panes(s.tinkers[i].share, beside, w, h)
+    let whole = ui.Box { w: px(w), h: px(h) }
+    if beside {
+        v.row("tinker", whole) { mut v =>
+            code_pane(mut v, k, s, i, room)
+            divider(mut v, k, "divider", .Code, true, x, w)
+            result_pane(mut v, k, s, i, room)
+        }
+    } else {
+        v.col("tinker", whole) { mut v =>
+            code_pane(mut v, k, s, i, room)
+            divider(mut v, k, "divider", .Code, false, TOOLBAR_H, h)
+            result_pane(mut v, k, s, i, room)
+        }
+    }
+}
+
+priv fn code_pane(mut v: ui.View<Msg>, k: Look, s: App, i: u64, room: Panes) {
+    let t = s.tinkers[i]
+    v.col("editor-pane", ui.Box { w: px(room.code_w), h: px(room.code_h + BAR_H + 1.0) }) { mut v =>
+        code_view(mut v, k, t, s.char_w, room.code_w, room.code_h)
+        rule(mut v, k, "rule")
+        bar(mut v, "run-bar", BAR_H) { mut v =>
+            if t.running is .Some(r) {
+                button(mut v, k, "stop", "Stop", .Quiet, .Stop)
+                ui.kit.spinner(mut v, "spinner", 14.0, k.muted)
+                let style = mono(mut v, SMALL_PT, k.muted)
+                v.text_box("stage", r.stage, .Fill, px(18.0), style)
+            } else {
+                button(mut v, k, "run", if t.code.selected().trim().is_empty() { "Run" } else { "Run selection" }, .Strong, .Run)
+                muted(mut v, k, "shortcut", if s.mac { "⌘↩" } else { "Ctrl+Enter" })
+                v.space()
+            }
+            muted(mut v, k, "language", t.language.label())
+        }
+    }
+}
+
+priv fn result_pane(mut v: ui.View<Msg>, k: Look, s: App, i: u64, room: Panes) {
+    let t = s.tinkers[i]
+    let (w, h) = (room.out_w, room.out_h)
+    let dim = v.style(ui.Style { opacity: if t.running is .Some(_) { 0.5 } else { 1.0 }, clip_children: true })
+    v.col("output-pane", ui.Box { w: px(w), h: px(h), style: dim }) { mut v =>
+        let .Some(r) = t.result else {
+            blank(mut v, k, .Terminal, "Run some code", "The value of the last line appears here, with the queries it made and what it logged.") { mut _v => }
+            return
+        }
+        header(mut v, k, r)
+        rule(mut v, k, "rule")
+        let foot = if r.logged > 0 { BAR_H + 1.0 } else { 0.0 }
+        let left = h - BAR_H - 1.0 - foot
+        v.col("body", ui.Box { w: px(w), h: px(left) }) { mut v =>
+            match r.view {
+                .Table => if r.table is .Some(g) { table_view(mut v, k, g, s.char_w, w, left) }
+                .Tree => tree_view(mut v, k, r, s.char_w, w, left)
+                .Sql => sql_view(mut v, k, r, s.char_w, w, left)
+                .Raw => raw_view(mut v, k, r, s.char_w, w, left)
+            }
+        }
+        if r.logged > 0 {
+            rule(mut v, k, "foot-rule")
+            bar(mut v, "logged", BAR_H) { mut v =>
+                muted(mut v, k, "count", "${nexus.count(r.logged, "log entry", "log entries")} during this run")
+                v.space()
+                button(mut v, k, "show-logs", "Show in Logs", .Quiet, .RunLogs)
+            }
+        }
+    }
+}
+
+priv fn header(mut v: ui.View<Msg>, k: Look, r: Shown) {
+    bar(mut v, "output-bar", BAR_H) { mut v =>
+        let views = r.views()
+        let labels: Vec<str> = [view.label(r) for view in views]
+        choices(mut v, k, "output-views", labels, views.find_index(|view| view == r.view), |i| .View { view: views[i] })
+        let (text, color) = match r.state { .Finished => ("Finished", k.success), .Failed => ("Failed", k.danger), .Stopped => ("Stopped", k.muted) }
+        badge(mut v, "status", text, color)
+        let style = mono(mut v, SMALL_PT, k.muted)
+        v.text_box("type", r.type_name, .Fill, px(18.0), style)
+        muted(mut v, k, "timing", r.timing)
+        icon_button(mut v, k, "copy-output", "Copy the raw output", .Copy, .CopyRaw)
+    }
+}
+
+/// Lines cut to fit a pane, as the ranges of the text they show.
+fn wrapped(text: str, columns: u64) -> Vec<(u64, u64)> {
+    let most = if columns < 8 { 8 } else { columns }
+    let out: Vec<(u64, u64)> = []
+    let from: u64 = 0
+    loop {
+        let end = line_to(text, from)
+        let at = from
+        loop {
+            let next = offset_at(text, at, most)
+            if next >= end { out.push((at, end)); break }
+            out.push((at, next))
+            at = next
+        }
+        if end >= text.len() { break }
+        from = end + 1
+    }
+    out
+}
+
+/// Text that's read line by line, in a pane that scrolls.
+fn text_pane(mut v: ui.View<Msg>, k: Look, key: str, pane: Pane, text: str, color: ui.Color, top: f32, char_w: f32, w: f32, h: f32) {
+    let lines = wrapped(text, ((w - 28.0) / char_w).to_u64())
+    let total = lines.len().to_f32() * LINE_H + 16.0
+    let at = bounded(top, total, h)
+    let style = v.style(ui.Style { font: ui.Font.sized(CODE_PT, ui.FACE_MONO), color: .Some(color), skip_text_measure: true, pad: ui.Insets { left: 14.0, top: 1.0, right: 0.0, bottom: 0.0 } })
+    let shown = window_on(lines.len(), LINE_H, at, h)
+    if at < 8.0 { shown.within = at - 8.0 }
+    rolled(mut v, k, key, pane, at, total, w, h, shown) { mut v =>
+        for i in shown.first..shown.end {
+            let (from, to) = lines[i]
+            v.text_box("line-$i", untabbed(nexus.cut(text, from, to), 0), px(w), px(LINE_H), style)
+        }
+    }
+}
+
+priv fn raw_view(mut v: ui.View<Msg>, k: Look, r: Shown, char_w: f32, w: f32, h: f32) {
+    if r.raw.trim().is_empty() {
+        blank(mut v, k, .Terminal, "Nothing printed", "The code ran without printing anything.") { mut _v => }
+        return
+    }
+    text_pane(mut v, k, "raw-output", .Result, r.raw, k.text, r.top, char_w, w, h)
+}
+
+priv const LEAF_H: f32 = 24.0
+
+priv fn tree_view(mut v: ui.View<Msg>, k: Look, r: Shown, char_w: f32, w: f32, h: f32) {
+    let .Some(root) = r.root else { return }
+    let lines = leaves(root, r.open)
+    let whole = node_at(root, r.picked)
+    let detail = lines.any(|l| l.path == r.picked && l.cut) && whole is .Some(_)
+    let shown_h = if detail { h * 0.6 } else { h }
+    let total = lines.len().to_f32() * LEAF_H + 12.0
+    let at = bounded(r.top, total, shown_h)
+    let shown = window_on(lines.len(), LEAF_H, at, shown_h)
+    rolled(mut v, k, "result-tree", .Result, at, total, w, shown_h, shown) { mut v =>
+        for i in shown.first..shown.end {
+            let l = lines[i]
+            let color = match l.kind {
+                .Null | .Opaque => k.faint
+                .Bool | .Number => k.warning
+                .String => k.success
+                _ => k.info
+            }
+            let label = if l.key.is_empty() { l.value.clone() } else { "${l.key}: ${l.value}" }
+            let style = ui.Style { bg: .Some(if l.path == r.picked { k.selected } else { ui.Color.clear() }), hover_bg: .Some(k.hover) }
+            let flags: u8 = if l.open && l.folds { ui.EXPANDED } else { 0 }
+            press(mut v, l.path, label, px(w), px(LEAF_H), style, flags, .Unfold { path: l.path.clone() }) { mut v =>
+                v.row("leaf", ui.Box { w: px(w), h: px(LEAF_H), gap: 6.0, align: .Center, pad: ui.Insets { left: 10.0 + l.depth.to_f32() * 16.0, top: 0.0, right: 10.0, bottom: 0.0 } }) { mut v =>
+                    if l.folds { icon(mut v, "arrow", if l.open { .Fold } else { .Right }, 12.0, k.faint) } else { v.spacer("arrow", px(12.0), px(12.0)) }
+                    if !l.key.is_empty() {
+                        let name = mono(mut v, SMALL_PT, k.text)
+                        v.text("key", "${l.key}:", name)
+                        v.decorative()
+                    }
+                    let value = mono(mut v, SMALL_PT, color)
+                    v.text_box("value", l.value, .Fill, px(18.0), value)
+                    v.decorative()
+                }
+            }
+        }
+    }
+    if detail && whole is .Some(text) {
+        rule(mut v, k, "detail-rule")
+        v.scroll("full-text", ui.Box { w: px(w), h: px(h - shown_h - 1.0), pad: ui.Insets.all(12.0) }) { mut v =>
+            let style = mono(mut v, SMALL_PT, k.text)
+            v.text_box("text", text, .Fill, .Hug, style)
+        }
+    }
+}
+
+const ROW_H: f32 = 28.0
+
+priv fn table_view(mut v: ui.View<Msg>, k: Look, g: Grid, char_w: f32, w: f32, h: f32) {
+    bar(mut v, "table-bar", BAR_H) { mut v =>
+        input(mut v, k, "table-filter", "Filter rows", g.filter, px(200.0), |move text| .Filter { text })
+        muted(mut v, k, "tally", g.tally())
+        v.space()
+        button(mut v, k, "export-csv", "Export CSV", .Bare, .Export { json: false })
+        button(mut v, k, "export-json", "Export JSON", .Bare, .Export { json: true })
+    }
+    // Whole columns scroll out of sight, one at a time...
+    let left = if g.left < g.columns.len() { g.left } else { 0 }
+    let widths: Vec<f32> = [g.width(i).to_f32() * char_w + 24.0 for i in 0..g.columns.len()]
+    let end = left
+    let used: f32 = 0.0
+    while end < widths.len() && used < w { used += widths[end]; end += 1 }
+    if used < w && end > left { widths[end - 1] += w - used }
+    let pad = ui.Insets { left: 12.0, top: 0.0, right: 6.0, bottom: 0.0 }
+    let clip = v.style(ui.Style { bg: .Some(k.raised), clip_children: true })
+    v.row("columns", ui.Box { w: px(w), h: px(ROW_H), style: clip }) { mut v =>
+        for i in left..end {
+            let mark = match g.sort { .Some(by) => if by.column != i { "" } else if by.down { " ↓" } else { " ↑" }, .None => "" }
+            let style = v.style(ui.Style { font: ui.Font.sized(SMALL_PT, ui.FACE_MEDIUM), color: .Some(k.muted), bg: .Some(ui.Color.clear()), hover_bg: .Some(k.selected), pressed_bg: .Some(k.selected), pad: ui.Insets { left: 12.0, top: 6.0, right: 6.0, bottom: 6.0 } })
+            v.button_box("column-$i", "${g.columns[i]}$mark", px(widths[i]), px(ROW_H), style, .Sort { column: i })
+        }
+    }
+    let body = h - BAR_H - ROW_H
+    if g.order.is_empty() {
+        let (title, hint) = if g.rows.is_empty() { ("No rows", "The value has no records in it.") } else { ("No rows match", "Try another filter.") }
+        blank(mut v, k, .Search, title, hint) { mut _v => }
+        return
+    }
+    let total = g.order.len().to_f32() * ROW_H
+    let at = bounded(g.top, total, body)
+    let shown = window_on(g.order.len(), ROW_H, at, body)
+    rolled(mut v, k, "table-rows", .Result, at, total, w, body, shown) { mut v =>
+        let line = v.style(ui.Style { hover_bg: .Some(k.hover), clip_children: true })
+        for i in shown.first..shown.end {
+            v.row_ix(i, ui.Box { w: px(w), h: px(ROW_H), align: .Center, style: line }) { mut v =>
+                for c in left..end {
+                    let cell = g.rows[g.order[i]][c]
+                    let color = match cell.kind { .Null => k.faint, .Number | .Bool => k.warning, .String => k.text, _ => k.info }
+                    let style = v.style(ui.Style { font: ui.Font.sized(SMALL_PT, ui.FACE_MONO), color: .Some(color), pad })
+                    v.text_box("cell-$c", if cell.kind is .Null { "null" } else { cell.text.replace("\n", "⏎") }, px(widths[c]), px(18.0), style)
+                }
+            }
+        }
+    }
+    if left > 0 || end < g.columns.len() {
+        v.on_key(.Left, ui.Mods {}, .Columns { left: if left > 0 { left - 1 } else { 0 } })
+    }
+}
+
+/// How many queries are drawn.
+priv const SHOWN: u64 = 300
+
+priv fn sql_view(mut v: ui.View<Msg>, k: Look, r: Shown, char_w: f32, w: f32, h: f32) {
+    v.scroll("queries", ui.Box { w: px(w), h: px(h) }) { mut v =>
+        if !r.suspects.is_empty() {
+            let note = v.style(ui.Style { bg: .Some(k.warning.with_alpha(0.12)) })
+            v.col("suspects", ui.Box { w: .Fill, gap: 4.0, style: note, pad: ui.Insets.all(12.0) }) { mut v =>
+                let title = strong(mut v, 12.5, k.warning)
+                v.text("title", "Possible N+1: the same query ran many times", title)
+                let text = mono(mut v, SMALL_PT, k.text)
+                for i in 0..r.suspects.len() { v.text_box("suspect-$i", "${r.suspects[i].count}× ${r.suspects[i].shape}", .Fill, .Hug, text) }
+            }
+        }
+        let count = if r.queries.len() < SHOWN { r.queries.len() } else { SHOWN }
+        for i in 0..count {
+            let q = r.queries[i]
+            v.row_at("query", i, ui.Box { w: .Fill, gap: 10.0, pad: ui.Insets { left: 12.0, top: 7.0, right: 6.0, bottom: 7.0 } }) { mut v =>
+                v.col("what", ui.Box { w: .Fill, gap: 2.0 }) { mut v =>
+                    let style = mono(mut v, SMALL_PT, k.text)
+                    v.text_box("sql", q.sql, .Fill, .Hug, style)
+                    if !q.bindings.is_empty() {
+                        let small = mono(mut v, 11.5, k.muted)
+                        v.text_box("bindings", std.text.join([if b.kind is .Null { "null" } else { b.text.clone() } for b in q.bindings], ", "), .Fill, .Hug, small)
+                    }
+                }
+                if r.repeats[i] > REPEATS { badge(mut v, "repeats", "×${r.repeats[i]}", k.warning) }
+                if q.ms is .Some(ms) { muted(mut v, k, "ms", milliseconds(ms)) }
+                icon_button(mut v, k, "copy", "Copy the query", .Copy, .Copy { text: q.sql.clone() })
+            }
+            rule(mut v, k, "rule-$i")
+        }
+        if r.queries.len() > SHOWN { v.col("more", ui.Box { pad: ui.Insets.all(12.0) }) { mut v =>
+            muted(mut v, k, "text", "… ${r.queries.len() - SHOWN} more") }
+        }
+    }
+}
