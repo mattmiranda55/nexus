@@ -1,0 +1,209 @@
+namespace nexus.tinker
+
+priv fn captured(code: str) -> str {
+    let script = capture(code)
+    assert script.captured
+    script.code.clone()
+}
+
+priv fn alone(code: str) -> bool { capture(code) == Script { code: code.clone(), captured: false } }
+
+test "the last expression is assigned" {
+    assert captured("$$a = 40;\n$$a + 2;") == "$$a = 40;\n$$__nexusResult = ($$a + 2);"
+    assert captured("collect([1, 2])\n    ->map(fn ($$x) => $$x * 2);") == "$$__nexusResult = (collect([1, 2])\n    ->map(fn ($$x) => $$x * 2));"
+    assert captured("5;\n// done") == "$$__nexusResult = (5);\n// done"
+    assert captured("<?php\n1;") == "$$__nexusResult = (1);"
+    assert captured("'é' . 'ü';") == "$$__nexusResult = ('é' . 'ü');"
+}
+
+test "a missing semicolon is added where a comment cannot swallow it" {
+    assert captured("User::count()") == "$$__nexusResult = (User::count())\n;"
+    assert captured("2 + 3 // sum") == "$$__nexusResult = (2 + 3) // sum\n;"
+}
+
+test "code without a value or with a mistake is left alone" {
+    assert alone("echo 'hi';")
+    assert alone("$$x = ;")
+    assert alone("foreach ([1] as $$x) { echo $$x; }")
+    assert alone("foo(1;")
+    assert alone("function a() { return 1; }")
+    assert alone("if (1): foo(); endif;")
+    assert alone("static $$count = 0;")
+}
+
+test "strings comments and blocks do not end a statement" {
+    assert captured("if (true) { a(); } else { b(); }\n$$x") == "if (true) { a(); } else { b(); }\n$$__nexusResult = ($$x)\n;"
+    assert captured("\"{$$a[\"b;\"]};\"; /* ; */ 'it\\'s;' # ;") == "\"{$$a[\"b;\"]};\"; /* ; */ $$__nexusResult = ('it\\'s;') # ;\n;"
+    assert captured("$$x = <<<'EOT'\n  a;\n  EOT;\n$$x") == "$$x = <<<'EOT'\n  a;\n  EOT;\n$$__nexusResult = ($$x)\n;"
+    assert captured("static::all()") == "$$__nexusResult = (static::all())\n;"
+    assert captured("(function () { return 1; })();") == "$$__nexusResult = ((function () { return 1; })());"
+    assert captured("$$f = function () { return 1; };") == "$$__nexusResult = ($$f = function () { return 1; });"
+}
+
+test "psysh commands are left alone even when they parse" {
+    for command in ["ls", "ls -al", "wtf", "doc User", "show $$user", "help", "?"] { assert alone(command) }
+    let _ = captured("dump($$user)")
+    let _ = captured("dump ($$user)")
+    let _ = captured("$$ls = 1")
+}
+
+test "echoed input goes and printed text stays" {
+    assert without_echo("> $$a = 1;\n\n> echo 'hello';\n> hello", "$$a = 1;\necho 'hello';") == "hello"
+    assert without_echo("> echo \"> not input\";\n> > not input", "echo \"> not input\";") == "> not input"
+    assert without_echo("> if (true) {\n.   $$y = 1;\n. }\n> = null", "if (true) {\n  $$y = 1;\n}") == "null"
+    assert without_echo("> 5;\r\n> = 5\r\n", "5;") == "5"
+}
+
+test "long lines echoed cut short go too" {
+    let text = "A".repeat(120)
+    let long = "echo \"$text\";"
+    assert without_echo("> \r<${nexus.cut(long, long.len() - 40, long.len())}\n> $text", long) == text
+}
+
+test "values lose their marker and keep their shape" {
+    assert without_echo("> $$x;\n> = [\n    10,\n    20,\n  ]", "$$x;") == "[\n  10,\n  20,\n]"
+    assert without_echo("> dump('hi'); $$r = (7);\n> $$r;\n> \"hi\" // eval()'d code:1\n\n= 7", "dump('hi'); $$r = (7);\n$$r;") == "\"hi\" // eval()'d code:1\n\n7"
+}
+
+test "an exception does not show our own null" {
+    let output = read_php("> throw new X;\n> X  boom.\n\n= null\n", "", "throw new X;", true)
+    assert output.envelope is .None
+    assert output.raw == "X  boom."
+}
+
+test "the last rust expression loses its semicolon" {
+    assert snippet("let a = 1;\na + 1;") == "{ let a = 1;\na + 1\n}"
+    assert snippet("\"é;\".len(); // done;") == "{ \"é;\".len() // done;\n}"
+    assert snippet("User::query().count().await?") == "{ User::query().count().await?\n}"
+    assert snippet("if a { b(); }\nx(r#\"\";\"#, ';', 'a');") == "{ if a { b(); }\nx(r#\"\";\"#, ';', 'a')\n}"
+    assert snippet("match a { _ => 1 }.max(2);") == "{ match a { _ => 1 }.max(2)\n}"
+}
+
+test "rust statements and mistakes are left for the compiler" {
+    for code in ["let a = 1;", "let x = ;", "", "use std::fs;", "let Some(a) = b else { return };", "foo(;"] { assert snippet(code) == "{ $code\n}" }
+}
+
+test "rust errors point at the snippet" {
+    let stderr = "   Compiling nexus-tinker v0.0.0\nerror[E0425]: cannot find value `nope`\n --> src/snippet.rs:2:1\n\nFor more information about this error, try `rustc --explain E0425`.\nerror: could not compile `nexus-tinker` (bin \"nexus-tinker\") due to 1 previous error\n"
+    assert rust_errors(stderr) == "error[E0425]: cannot find value `nope`\n --> tinker:2:1"
+    assert rust_errors("error: x --> C:\\data\\src\\snippet.rs:1:1") == "error: x --> tinker:1:1"
+}
+
+test "the manifest follows the project's" {
+    let app = Package {
+        name: "shop", manifest_path: "/shop/Cargo.toml"
+        dependencies: [
+            Dependency { name: "laravel-rust", source: .Some("registry+https://github.com/rust-lang/crates.io-index") },
+            Dependency { name: "insta", kind: .Some("dev") },
+        ]
+    }
+    let root = "[profile.dev]\ndebug = 0\n[patch.crates-io]\nfoo = { path = \"../foo\" }\n[dependencies]\nx = \"1\"\n"
+    let made = manifest(app, "/shop", "/shop", root)
+    let text = match made { .Ok(t) => t.clone(), .Err(e) => e.clone() }
+    let doc = toml.parse(text)?
+    assert at(doc, ["dependencies", "app", "path"]) == "/shop"
+    assert at(doc, ["dependencies", "laravel-rust", "version"]) == "*"
+    assert at(doc, ["dependencies", "insta"]) == ""
+    assert at(doc, ["profile", "dev", "debug"]) == "0"
+    assert at(doc, ["patch", "crates-io", "foo", "path"]).ends_with("foo")
+}
+
+/// What a TOML document has at `path`, as text.
+priv fn at(doc: toml.Value, path: Vec<str>) -> str {
+    let here = doc.clone()
+    for key in path { here = here.get(key) ?? return "" }
+    toml.encode_json(here, false).trim_bytes(|b| b == 34)
+}
+
+test "laravel comes from where the project gets it" {
+    let git = Dependency { name: "laravel-rust", source: .Some("git+https://github.com/laravel/rust-framework?branch=a%2Fb#abc") }
+    let made = same_dependency(git)
+    if made is .Ok(text) {
+        assert text.contains("git = \"https://github.com/laravel/rust-framework\"")
+        assert text.contains("branch = \"a/b\"")
+    } else { assert false }
+}
+
+test "the go module is read from go.mod" {
+    assert module("// shop\nmodule example.com/shop // it\n\ngo 1.27\n") == .Some("example.com/shop")
+}
+
+test "go errors point at the snippet" {
+    assert go_errors("# app/nexus_tinker\n../data/tinker/go/tinker:2: undefined: x\n") == "tinker:2: undefined: x"
+    assert go_errors("C:\\data\\tinker:2: undefined: x") == "tinker:2: undefined: x"
+}
+
+test "the payload is cut out of the output" {
+    let split = split_payload("a$START{\"x\":\"$END\"}${END}b")
+    assert split.payload == .Some("{\"x\":\"$END\"}")
+    assert split.printed == "ab"
+    let short = split_payload("a\n$START{\"x\"")
+    assert short.payload is .None
+    assert short.printed == "a\n"
+    assert split_payload("plain").printed == "plain"
+}
+
+test "a compiled snippet's text is what it printed then its value then its log" {
+    let output = compiled_output("hello\n$START{\"type\":\"i64\",\"json\":3,\"debug\":\"3\",\"ms\":1.5,\"queries\":[{\"sql\":\"select 1\",\"time\":0.2}]}$END\n", "INFO app: hi\n")
+    assert output.raw == "hello\n3\nINFO app: hi"
+    let .Some(envelope) = output.envelope else { assert false; return }
+    assert envelope.type_name == "i64"
+    assert envelope.queries.len() == 1
+}
+
+priv fn of(name: str, json: str) -> Envelope fails { std.json.Bad } {
+    let bytes = std.bytes.of_str(json)
+    from_json(name, .Some(std.json.Cursor.new(bytes.view_of())), "", [], .Some(1.0))?
+}
+
+test "a list of records is also a table" {
+    let envelope = of("alloc::vec::Vec<app::models::user::User>", "[{\"id\": 1, \"tags\": [\"a\"]}, {\"id\": 2, \"name\": \"Bo\"}]")?
+    assert envelope.type_name == "Vec<User>"
+    assert envelope.root.class == "Vec<User>"
+    let .Some(table) = envelope.table else { assert false; return }
+    assert table.columns == ["id", "tags", "name"]
+    assert table.rows[0] == [Cell { kind: .Number, text: "1" }, Cell { kind: .String, text: "list[1]" }, Cell {}]
+    assert table.rows[1] == [Cell { kind: .Number, text: "2" }, Cell {}, Cell { kind: .String, text: "Bo" }]
+}
+
+test "scalars lists of scalars and nothing are not tables" {
+    for json in ["3", "[1, 2]", "[]", "null", "{\"a\": 1}"] { assert of("x", json)?.table is .None }
+}
+
+test "big values are cut and say so" {
+    let many = of("x", "[${"{\"a\": 1},".repeat(599)}{\"a\": 1}]")?
+    assert many.root.entries.len() == 200
+    assert many.root.truncated
+    let .Some(table) = many.table else { assert false; return }
+    assert table.rows.len() == 500
+    assert table.count == 600
+    let long = of("x", "\"${"é".repeat(20001)}\"")?
+    assert long.root.length == 20001
+    assert long.root.truncated
+    let deep = of("x", "${"[".repeat(10)}1${"]".repeat(10)}")?
+    let node = deep.root.clone()
+    while !node.entries.is_empty() { node = node.entries[0].node.clone() }
+    assert node.collapsed
+}
+
+test "a value without json shows its debug text" {
+    let envelope = from_json("app::Secret", .None, "Secret { .. }\nmore", [], .Some(1.0))?
+    assert envelope.preview == "Secret { .. }"
+    assert envelope.root.kind is .Opaque
+}
+
+test "type names lose their paths everywhere" {
+    assert short_type("core::option::Option<(i64, a::b::C)>") == "Option<(i64, C)>"
+    assert short_type("[]models.User") == "[]models.User"
+    assert short_type("app::run::{{closure}}::Shown") == "Shown"
+}
+
+test "php's envelope is read" {
+    let envelope = from_php("{\"meta\":{\"phpType\":\"Illuminate\\\\Support\\\\Collection\",\"preview\":\"Collection(1)\"},\"root\":{\"kind\":\"collection\",\"count\":1,\"class\":\"C\",\"entries\":[{\"key\":\"0\",\"node\":{\"kind\":\"string\",\"value\":\"é\",\"length\":1,\"truncated\":false}}]},\"table\":{\"columns\":[\"a\"],\"rows\":[[1.5],[null],[true]],\"count\":3,\"truncated\":false},\"queries\":[{\"sql\":\"select ?\",\"bindings\":[1,\"x\"],\"time\":0.5}],\"timing\":{\"ms\":2.5}}")?
+    assert envelope.root.kind is .Collection
+    assert envelope.root.entries[0].node.text == "é"
+    assert envelope.ms == .Some(2.5)
+    assert envelope.queries[0].bindings[1] == Cell { kind: .String, text: "x" }
+    let .Some(table) = envelope.table else { assert false; return }
+    assert table.rows[2][0].text == "true"
+}

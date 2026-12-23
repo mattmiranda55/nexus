@@ -1,0 +1,161 @@
+/// PHP: pipes the code to the project's own `php artisan tinker`.
+///
+/// PsySH only records the value of a statement, and only prints its `= …` line, when that
+/// statement is the last of its input. Nexus always sends its emitter after the user's code, so
+/// the code's last expression is assigned to a variable the emitter reads, and that variable is
+/// evaluated again on the very last line.
+namespace nexus.tinker
+
+priv const RESULT: str = "$$__nexusResult"
+priv const STARTED: str = "$$__nexusStarted"
+
+fn run_php(space: Space, code: str, stop: || -> bool) -> Output
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { nexus.process.Failure }
+{
+    let .Some(php) = nexus.php.resolve(space.machine, space.folder, space.php_path) else { return failed(nexus.php.MISSING) }
+    let script = capture(code)
+    let last = if script.captured { "$RESULT;\n" } else { "" }
+    let input = "${preamble()}${script.code}\n${emitter()}$last"
+    let done = nexus.process.run(space.program(php, ["artisan", "tinker"], input, RUN_LIMIT_MS), stop, |_line| {})?
+    read_php(done.stdout, done.stderr, input, script.captured)
+}
+
+/// Defines the serializer and starts recording queries. Each line is a statement, not an
+/// expression, so PsySH prints nothing for it. The clock starts last, so it covers only the user's
+/// code.
+priv fn preamble() -> str {
+    let body = std.bytes.of_str(SERIALIZER.strip_prefix("<?php") ?? SERIALIZER)
+    let packed = std.enc.base64_str(body.view_of(), .Standard)
+    "if (! function_exists('nexus_serialize')) { eval(base64_decode('$packed')); }\ntry { \\DB::connection()->flushQueryLog(); \\DB::connection()->enableQueryLog(); } catch (\\Throwable $$e) {}\n$STARTED = hrtime(true);\n"
+}
+
+priv fn emitter() -> str {
+    "echo \"$START\".json_encode(nexus_envelope($RESULT ?? null, $STARTED ?? null), JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES | JSON_PARTIAL_OUTPUT_ON_ERROR | JSON_INVALID_UTF8_SUBSTITUTE).\"$END\";\n"
+}
+
+fn read_php(stdout: str, stderr: str, input: str, captured: bool) -> Output {
+    let parts = split_payload(stdout)
+    let raw = parts.printed.clone()
+    let envelope: Option<Envelope> = .None
+    if parts.payload is .Some(payload) { envelope = (try from_php(payload)).ok() }
+    // An exception skips the emitter, but the last line still prints the unset variable...
+    if captured && envelope is .None { raw = without_own_null(raw) }
+    if !stderr.is_empty() { raw = "${raw.trim_bytes(|b| b == 10 || b == 13)}\n$stderr" }
+    Output { raw: without_echo(raw, input), envelope }
+}
+
+priv fn without_own_null(raw: str) -> str {
+    let text = raw.trim_end()
+    let kept = text.strip_suffix("= null") ?? return raw.clone()
+    kept = kept.strip_suffix("> ") ?? kept.clone()
+    if kept.is_empty() || kept.ends_with("\n") { kept } else { raw.clone() }
+}
+
+@derive(Eq, Show)
+struct Script {
+    code: str,
+    /// Whether the code's value ends up in `RESULT`.
+    captured: bool,
+}
+
+/// Assigns the value of the last expression to `RESULT`. Anything that isn't PHP, such as PsySH's
+/// own commands or code with a mistake in it, is left for PsySH to answer.
+fn capture(typed: str) -> Script {
+    let trimmed = typed.trim()
+    let code = (trimmed.strip_prefix("<?php") ?? trimmed.clone()).trim()
+    let alone = Script { code: code.clone(), captured: false }
+    if is_shell_command(code) { return alone }
+    let .Some(all) = statements(code, .Php) else { return alone }
+    if all.is_empty() { return alone }
+    let last = all[all.len() - 1]
+    if !last.expression || !looks_whole(nexus.cut(code, last.start, last.end)) { return alone }
+    // PsySH accepts a missing last semicolon only at the end of its input. It goes on a line of its
+    // own, where a trailing comment can't swallow it...
+    let ending = if last.closed { "" } else { "\n;" }
+    let before = nexus.cut(code, 0, last.start)
+    let value = nexus.cut(code, last.start, last.end)
+    let after = nexus.cut(code, last.end, code.len())
+    Script { code: "$before$RESULT = ($value)$after$ending", captured: true }
+}
+
+/// Whether an expression could end where this one does. A mistake is better reported by PHP on
+/// the code as it was typed.
+priv fn looks_whole(value: str) -> bool {
+    if value.ends_with("++") || value.ends_with("--") { return true }
+    let last = value.byte(value.len() - 1)
+    let first = value.byte(0)
+    let dangling: view str = "=+-*/.,<>&|^%?:!~@$$\\"
+    for i in 0..dangling.len() { if dangling.byte(i) == last { return false } }
+    first != '=' && first != '*' && first != '/' && first != '.' && first != ',' && first != '?' && first != ')'
+}
+
+/// PsySH's own commands. Several also parse as PHP (`ls` is a constant, `ls -al` a subtraction), so
+/// they have to be recognised first: one line that starts with a command's name, followed by
+/// nothing that would make it PHP.
+priv fn is_shell_command(code: str) -> bool {
+    if code.contains("\n") { return false }
+    let space = code.find_byte_from(0, |b| b <= 32) ?? code.len()
+    let name = nexus.cut(code, 0, space).lower()
+    match name {
+        "help" | "?" | "ls" | "dir" | "dump" | "doc" | "rtfm" | "man" | "show" | "wtf" | "last-exception" | "whereami" | "throw-up"
+        | "timeit" | "trace" | "history" | "hist" | "buffer" | "buf" | "clear" | "edit" | "sudo" | "copy" | "exit" | "quit" | "q" => {}
+        _ => return false
+    }
+    let rest = nexus.cut(code, space, code.len()).trim_start()
+    let assigns = rest.starts_with("=") && !rest.starts_with("==") && !rest.starts_with("=>")
+    !assigns && !rest.starts_with("(") && !rest.starts_with("::") && !rest.starts_with("->")
+}
+
+/// Removes the input PsySH echoes behind its prompts, and turns its `= …` blocks into plain values.
+///
+/// Piped, PsySH first echoes every line it was sent behind `> ` or `. `, then prints all output
+/// starting on one last prompt. So exactly the lines that were sent are dropped, and everything
+/// after them is kept as it is, even when it looks like a prompt.
+fn without_echo(output: str, input: str) -> str {
+    let sent: Vec<str> = []
+    for line in input.lines() { if !line.trim().is_empty() { sent.push(line.trim()) } }
+    // A lone \r is PsySH redrawing a long line it cut short, not the end of one...
+    let lines = output.replace("\r", "").split("\n")
+    let kept: Vec<str> = []
+    let echoing = true
+    let in_value = false
+    for whole in lines {
+        let line = whole.trim_end()
+        if echoing {
+            let trimmed = line.trim()
+            if trimmed.is_empty() { continue }
+            if after_prompt(trimmed) is .Some(content) {
+                if content.is_empty() || is_echo(content, sent) { continue }
+                line = content.clone()
+            }
+            echoing = false
+        }
+        if line.starts_with("= ") {
+            in_value = true
+            kept.push(nexus.cut(line, 2, line.len()))
+        } else if in_value && line.starts_with("  ") {
+            // The value's other lines are indented to sit under its first...
+            kept.push(nexus.cut(line, 2, line.len()))
+        } else {
+            in_value = false
+            kept.push(line.clone())
+        }
+    }
+    let text = std.text.join(kept, "\n").trim_bytes(|b| b == 10)
+    if text.is_empty() { "null" } else { text }
+}
+
+priv fn after_prompt(line: str) -> Option<str> {
+    if !line.starts_with(">") && !line.starts_with(".") { return .None }
+    let rest = nexus.cut(line, 1, line.len())
+    if rest.is_empty() || rest.byte(0) <= ' ' { .Some(rest.trim()) } else { .None }
+}
+
+/// PsySH cuts a long line short from the left, behind a `<`.
+priv fn is_echo(content: str, sent: Vec<str>) -> bool {
+    if sent.contains(content) { return true }
+    let end = content.strip_prefix("<") ?? return false
+    if end.is_empty() { return false }
+    for line in sent { if line.ends_with(end) { return true } }
+    false
+}

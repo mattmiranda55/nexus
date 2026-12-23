@@ -1,0 +1,137 @@
+/// Runs a snippet of code inside a project's own Laravel application.
+namespace nexus.tinker
+
+/// How long the user's code may take. Compiling a Rust or Go project first doesn't count.
+priv const RUN_LIMIT_MS: u64 = 60000
+priv const START: str = "__NEXUS_OUT_START__"
+priv const END: str = "__NEXUS_OUT_END__"
+
+/// What a run is doing, for the window to show.
+@derive(Eq, Show)
+pub enum Stage {
+    /// Compiling, with the compiler's latest line.
+    Building { line: str },
+    Running,
+}
+
+/// What a run left behind.
+pub struct Outcome {
+    /// Whether the code ran to its end.
+    pub ok: bool,
+    /// What it printed, then its value as text.
+    pub raw: str,
+    /// The value, when there was one to look at.
+    pub envelope: Option<Envelope> = .None,
+    /// The whole run, the project's boot included.
+    pub elapsed_ms: u64,
+    /// What the project logged meanwhile.
+    pub logs: Vec<nexus.logs.Entry> = [],
+}
+
+/// What a language's runner returns.
+struct Output {
+    raw: str,
+    envelope: Option<Envelope> = .None,
+}
+
+fn failed(message: str) -> Output { Output { raw: "Error: $message" } }
+
+/// Where a snippet runs.
+struct Space {
+    machine: nexus.Machine,
+    folder: str,
+    php_path: Option<str>,
+}
+
+/// A process in the project's folder, with an environment that's the project's own.
+fn Space.program(s: Space, program: str, args: Vec<str>, input: str, timeout_ms: u64) -> nexus.process.Process {
+    nexus.process.Process {
+        program: program.clone(), args: args.clone(), dir: s.folder.clone()
+        env: nexus.tools.environment(s.machine, [])
+        input: input.clone(), timeout_ms
+    }
+}
+
+/// A folder of Nexus's own for generated programs.
+fn Space.scratch(s: Space, name: str) -> str { nexus.join(nexus.join(s.machine.data, "storage/tinker"), name) }
+
+/// The code a project's editor starts with.
+pub fn starter(language: nexus.store.Language) -> str {
+    let body = match language {
+        .Php => "User::count();"
+        .Rust => "User::query().count().await?"
+        .Go => "model.Query[models.User]().Count(ctx)"
+    }
+    "// Explore your app. Cmd/Ctrl+Enter runs it.\n$body"
+}
+
+/// Runs `code` in the project. A run ends, with everything it started, when `stop` says so.
+pub fn run(
+    machine: nexus.Machine, project: nexus.store.Project, code: str, php_path: Option<str>,
+    stop: || -> bool, progress: |Stage| -> (),
+) -> Outcome needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let space = Space { machine: machine.clone(), folder: project.path.clone(), php_path: php_path.clone() }
+    let mark = nexus.logs.Mark.now(project.path)
+    let started = std.sys.Clock.now()
+    let output = if nexus.projects.detect(project.path) == .Some(project.language) {
+        try {
+            match project.language {
+                .Php => {
+                    progress(.Running)
+                    run_php(space, code, stop)?
+                }
+                .Rust => run_rust(space, code, stop, progress)?
+                .Go => run_go(space, code, stop, progress)?
+            }
+        } catch {
+            e => failed(e.text()),
+        }
+    } else {
+        failed("${project.path} is no longer a Laravel project for ${project.language.label()}")
+    }
+    let elapsed_ms = (std.sys.Clock.now() - started) / 1000000
+    let logs = mark.entries_since(project.path)
+    let Output { raw, envelope } = output
+    Outcome { ok: envelope is .Some(_), raw, envelope, elapsed_ms, logs }
+}
+
+struct Printed { payload: Option<str>, printed: str }
+
+/// Splits what a run printed into the payload between the markers and everything else.
+fn split_payload(output: str) -> Printed {
+    // The start is printed before any payload, so the first is ours. The end may also be part of
+    // the data, so the last is...
+    let start = output.find(START) ?? return Printed { payload: .None, printed: output.clone() }
+    let after = start + START.len()
+    let before = nexus.cut(output, 0, start)
+    let end = output.rfind(END) ?? 0
+    // Cut short, so nothing after the start is the user's...
+    if end < after { return Printed { payload: .None, printed: before } }
+    Printed { payload: .Some(nexus.cut(output, after, end)), printed: "$before${nexus.cut(output, end + END.len(), output.len())}" }
+}
+
+/// The output of a compiled snippet: its report, and what it printed itself.
+fn compiled_output(stdout: str, stderr: str) -> Output {
+    let split = split_payload(stdout)
+    let parts: Vec<str> = [split.printed.trim_bytes(|b| b == 10 || b == 13)]
+    let envelope: Option<Envelope> = .None
+    if split.payload is .Some(payload) && (try from_report(payload)).ok() is .Some(report) {
+        parts.push(report.1.trim_end())
+        envelope = .Some(report.0.clone())
+    }
+    parts.push(stderr.trim_end())
+    Output { raw: std.text.join(parts.filter { part => !part.is_empty() }, "\n"), envelope }
+}
+
+/// Writes a file of Nexus's own.
+fn put(path: str, contents: str) needs { std.sys.Fs } fails { nexus.process.Failure } {
+    try { std.sys.Fs.write(path, std.bytes.of_str(contents))? } catch {
+        e => fail .Lost { reason: "Couldn't prepare the snippet: ${nexus.explain(e)}" },
+    }
+}
+
+fn make_dir(path: str) needs { std.sys.Fs } fails { nexus.process.Failure } {
+    try { std.sys.Fs.make_dir_all(path)? } catch {
+        e => fail .Lost { reason: "Couldn't prepare the snippet: ${nexus.explain(e)}" },
+    }
+}

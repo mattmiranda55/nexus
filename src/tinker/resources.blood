@@ -1,0 +1,794 @@
+/// The programs Nexus runs inside a project, from `resources/tinker`. Blood has no way to embed a
+/// file, so they're repeated here; a test fails when the two differ.
+namespace nexus.tinker
+
+pub const SERIALIZER: str = r###"<?php
+
+/**
+ * Nexus's value serializer for PHP projects.
+ *
+ * Nexus compiles this file into its binary and evals it inside the target project's
+ * `php artisan tinker` process (src/services/tinker/php.rs), where it turns the last value into the
+ * envelope the window renders as a table, a tree and SQL.
+ *
+ * It runs in someone else's app, so it must stay free of dependencies, global (the emitter calls
+ * these helpers by bare name) and capped: a `User::all()` on a million rows mustn't fill the pipe.
+ * Laravel's classes are probed with instanceof, never required.
+ */
+if (! defined('NEXUS_MAX_DEPTH')) {
+    define('NEXUS_MAX_DEPTH', 6);        // nesting levels before a node is summarised
+    define('NEXUS_MAX_CHILDREN', 200);   // entries rendered per array/object node
+    define('NEXUS_MAX_ROWS', 500);       // rows collected for the tabular view
+    define('NEXUS_MAX_STRING', 20000);   // chars kept per string (true length preserved)
+}
+
+if (! function_exists('nexus_serialize')) {
+    /**
+     * The typed envelope for a single value: metadata + a recursive tree node
+     * (for the tree view) + an optional flat table (when the value is tabular).
+     */
+    function nexus_serialize($value): array
+    {
+        return [
+            'meta' => [
+                'phpType' => nexus_type_name($value),
+                'preview' => nexus_preview($value),
+            ],
+            'root' => nexus_node($value, 0),
+            'table' => nexus_table($value),
+        ];
+    }
+
+    /**
+     * The full payload emitted between sentinels: the value envelope plus any
+     * SQL captured via DB::enableQueryLog() during the run (folded in here so
+     * nexus_serialize() stays pure and unit-testable without a database), and
+     * how long the user's code took: $started is the hrtime() the preamble
+     * recorded just before it, so Laravel's boot isn't counted.
+     */
+    function nexus_envelope($value, $started = null): array
+    {
+        $elapsed = is_int($started) ? hrtime(true) - $started : null;
+
+        $env = nexus_serialize($value);
+        $env['queries'] = nexus_queries();
+        $env['timing'] = [
+            'ms' => $elapsed === null ? null : round($elapsed / 1e6, 2),
+            'memoryPeak' => memory_get_peak_usage(true),
+        ];
+
+        return $env;
+    }
+
+    function nexus_type_name($value): string
+    {
+        if (is_object($value)) {
+            return get_class($value);
+        }
+
+        return match (true) {
+            is_int($value) => 'integer',
+            is_float($value) => 'double',
+            is_bool($value) => 'boolean',
+            is_string($value) => 'string',
+            is_array($value) => 'array',
+            $value === null => 'null',
+            default => gettype($value),
+        };
+    }
+
+    /** A short, single-line human summary — what the type chip / raw hint shows. */
+    function nexus_preview($value): string
+    {
+        if ($value === null) {
+            return 'null';
+        }
+        if (is_bool($value)) {
+            return $value ? 'true' : 'false';
+        }
+        if (is_int($value) || is_float($value)) {
+            return (string) $value;
+        }
+        if (is_string($value)) {
+            $s = mb_substr($value, 0, 120);
+
+            return '"'.$s.(mb_strlen($value) > 120 ? '…' : '').'"';
+        }
+        if (nexus_is_model($value)) {
+            $key = method_exists($value, 'getKey') ? $value->getKey() : null;
+
+            return get_class($value).($key !== null ? ' #'.$key : '');
+        }
+        if (nexus_is_collection($value)) {
+            return 'Collection('.$value->count().')';
+        }
+        if (is_array($value)) {
+            return (array_is_list($value) ? 'array[' : 'array{').count($value).(array_is_list($value) ? ']' : '}');
+        }
+        if (is_object($value)) {
+            return get_class($value);
+        }
+
+        return gettype($value);
+    }
+
+    /** Recursive tree node with depth/child caps. */
+    function nexus_node($value, int $depth): array
+    {
+        if ($value === null) {
+            return ['kind' => 'null'];
+        }
+        if (is_bool($value)) {
+            return ['kind' => 'bool', 'value' => $value];
+        }
+        if (is_int($value)) {
+            return ['kind' => 'number', 'value' => $value, 'phpType' => 'integer'];
+        }
+        if (is_float($value)) {
+            // JSON can't carry INF/NAN — degrade to a string so the pipe survives.
+            return ['kind' => 'number', 'value' => is_finite($value) ? $value : (string) $value, 'phpType' => 'double'];
+        }
+        if (is_string($value)) {
+            $len = mb_strlen($value);
+            $truncated = $len > NEXUS_MAX_STRING;
+
+            return [
+                'kind' => 'string',
+                'value' => $truncated ? mb_substr($value, 0, NEXUS_MAX_STRING) : $value,
+                'length' => $len,
+                'truncated' => $truncated,
+            ];
+        }
+
+        // Models and collections normalise to their array shape but keep their
+        // class name so the tree can label them.
+        if (nexus_is_model($value)) {
+            return nexus_container('model', get_class($value), nexus_model_array($value), $depth);
+        }
+        if (nexus_is_collection($value)) {
+            return nexus_container('collection', get_class($value), $value->all(), $depth);
+        }
+        if (nexus_is_arrayable($value)) {
+            return nexus_container('object', get_class($value), $value->toArray(), $depth);
+        }
+        if (is_array($value)) {
+            return nexus_container(array_is_list($value) ? 'list' : 'assoc', null, $value, $depth);
+        }
+        if (is_object($value)) {
+            return nexus_container('object', get_class($value), get_object_vars($value), $depth);
+        }
+
+        // Closures, resources, etc.
+        return ['kind' => 'opaque', 'preview' => nexus_preview($value)];
+    }
+
+    /** Build an expandable node from an array-shaped value, honouring the caps. */
+    function nexus_container(string $kind, ?string $class, array $items, int $depth): array
+    {
+        $node = ['kind' => $kind, 'count' => count($items)];
+        if ($class !== null) {
+            $node['class'] = $class;
+        }
+
+        if ($depth >= NEXUS_MAX_DEPTH) {
+            $node['collapsed'] = true;
+            $node['preview'] = ($class ?? ucfirst($kind)).'('.count($items).')';
+
+            return $node;
+        }
+
+        $entries = [];
+        $i = 0;
+        foreach ($items as $key => $item) {
+            if ($i >= NEXUS_MAX_CHILDREN) {
+                $node['truncated'] = true;
+                break;
+            }
+            $entries[] = ['key' => (string) $key, 'node' => nexus_node($item, $depth + 1)];
+            $i++;
+        }
+        $node['entries'] = $entries;
+
+        return $node;
+    }
+
+    /**
+     * Flat table for tabular values (a list of models / assoc arrays), or null
+     * when the value isn't a uniform row set. Columns are the union of keys in
+     * insertion order; nested cell values collapse to a short preview so the
+     * grid stays flat (the tree view handles deep inspection).
+     */
+    function nexus_table($value): ?array
+    {
+        if (nexus_is_collection($value)) {
+            $items = $value->all();
+        } elseif (is_array($value) && array_is_list($value)) {
+            $items = $value;
+        } else {
+            return null;
+        }
+
+        if ($items === []) {
+            return null;
+        }
+
+        $columns = [];
+        $rows = [];
+        $count = 0;
+        foreach ($items as $item) {
+            if (nexus_is_model($item)) {
+                $row = nexus_model_array($item);
+            } elseif (nexus_is_arrayable($item)) {
+                $row = $item->toArray();
+            } elseif (is_array($item) && ! array_is_list($item)) {
+                $row = $item;
+            } else {
+                // A non-associative element (scalar, list) — not a table.
+                return null;
+            }
+
+            $count++;
+            if (count($rows) >= NEXUS_MAX_ROWS) {
+                continue; // keep counting the total, stop collecting cells
+            }
+            foreach (array_keys($row) as $k) {
+                if (! in_array((string) $k, $columns, true)) {
+                    $columns[] = (string) $k;
+                }
+            }
+            $rows[] = $row;
+        }
+
+        // Reshape into ordered cell arrays keyed by the discovered columns.
+        $cells = [];
+        foreach ($rows as $row) {
+            $line = [];
+            foreach ($columns as $col) {
+                $line[] = array_key_exists($col, $row) ? nexus_cell($row[$col]) : null;
+            }
+            $cells[] = $line;
+        }
+
+        return [
+            'columns' => $columns,
+            'rows' => $cells,
+            'count' => $count,
+            'truncated' => $count > count($rows),
+        ];
+    }
+
+    /** Scalar cells pass through; everything nested becomes a short preview. */
+    function nexus_cell($value)
+    {
+        if ($value === null || is_bool($value) || is_int($value) || is_string($value)) {
+            return $value;
+        }
+        if (is_float($value)) {
+            return is_finite($value) ? $value : (string) $value;
+        }
+
+        return nexus_preview($value);
+    }
+
+    /** SQL captured during the run, if query logging was enabled. Best-effort. */
+    function nexus_queries(): array
+    {
+        try {
+            if (! class_exists(\DB::class)) {
+                return [];
+            }
+            $log = \DB::getQueryLog();
+        } catch (\Throwable $e) {
+            return [];
+        }
+
+        $out = [];
+        foreach (array_slice($log, 0, 200) as $q) {
+            $bindings = $q['bindings'] ?? [];
+            $out[] = [
+                'sql' => $q['query'] ?? ($q['sql'] ?? ''),
+                'bindings' => array_map(
+                    fn ($b) => (is_scalar($b) || $b === null) ? $b : nexus_preview($b),
+                    is_array($bindings) ? $bindings : []
+                ),
+                'time' => $q['time'] ?? null,
+            ];
+        }
+
+        return $out;
+    }
+
+    function nexus_is_model($value): bool
+    {
+        return is_object($value) && $value instanceof \Illuminate\Database\Eloquent\Model;
+    }
+
+    function nexus_is_collection($value): bool
+    {
+        return is_object($value) && $value instanceof \Illuminate\Support\Collection;
+    }
+
+    function nexus_is_arrayable($value): bool
+    {
+        return is_object($value) && $value instanceof \Illuminate\Contracts\Support\Arrayable;
+    }
+
+    function nexus_model_array($model): array
+    {
+        // attributesToArray() gives the DB-backed columns without eagerly
+        // pulling every loaded relation into the row (toArray() would).
+        return method_exists($model, 'attributesToArray') ? $model->attributesToArray() : (array) $model;
+    }
+}
+"###
+
+pub const RUST_RUNNER: str = r###"//! Generated by Nexus to run a snippet inside this project. Safe to delete.
+#![allow(warnings)]
+
+use std::process::ExitCode;
+use std::sync::{Mutex, OnceLock};
+use std::time::Instant;
+
+use laravel::prelude::*;
+/* MODELS */
+
+mod nexus {
+    use std::fmt::Debug;
+
+    use serde::Serialize;
+    use serde_json::{Value, json};
+
+    pub static STARTED: super::OnceLock<super::Instant> = super::OnceLock::new();
+    pub static QUERIES: super::Mutex<Vec<Value>> = super::Mutex::new(Vec::new());
+
+    /// `(&Wrap(&value)).json()` picks the method of the first trait when the value has it, and the
+    /// second's otherwise: the second needs one more reference, so it's only tried after.
+    pub struct Wrap<'a, T>(pub &'a T);
+
+    pub trait Json {
+        fn json(&self) -> Option<Value>;
+    }
+    impl<T: Serialize> Json for Wrap<'_, T> {
+        fn json(&self) -> Option<Value> {
+            serde_json::to_value(self.0).ok()
+        }
+    }
+    pub trait NoJson {
+        fn json(&self) -> Option<Value> {
+            None
+        }
+    }
+    impl<T> NoJson for &Wrap<'_, T> {}
+
+    pub trait Text {
+        fn text(&self) -> String;
+    }
+    impl<T: Debug> Text for Wrap<'_, T> {
+        fn text(&self) -> String {
+            format!("{:#?}", self.0)
+        }
+    }
+    pub trait NoText {
+        fn text(&self) -> String;
+    }
+    impl<T> NoText for &Wrap<'_, T> {
+        fn text(&self) -> String {
+            let name = std::any::type_name::<T>();
+            if name.contains("{{closure}}") || name.contains("Future") {
+                format!("{name} (a future: did you forget `.await`?)")
+            } else {
+                name.to_owned()
+            }
+        }
+    }
+
+    pub fn type_of<T>(_: &T) -> &'static str {
+        std::any::type_name::<T>()
+    }
+
+    pub fn emit(type_name: &str, json: Option<Value>, debug: String, ms: f64) {
+        let queries = std::mem::take(&mut *QUERIES.lock().unwrap());
+        // `null` is a value too, so a missing one is left out...
+        let mut report = json!({ "type": type_name, "debug": debug, "ms": ms, "queries": queries });
+        if let Some(json) = json {
+            report["json"] = json;
+        }
+        println!("__NEXUS_OUT_START__{report}__NEXUS_OUT_END__");
+    }
+}
+
+async fn snippet() -> laravel::Result<()> {
+    use nexus::{Json as _, NoJson as _, NoText as _, Text as _};
+
+    nexus::STARTED.set(Instant::now()).ok();
+    let value = include!("snippet.rs");
+    let ms = nexus::STARTED.get().unwrap().elapsed().as_secs_f64() * 1000.0;
+    let wrapped = nexus::Wrap(&value);
+    nexus::emit(nexus::type_of(&value), (&wrapped).json(), (&wrapped).text(), ms);
+
+    Ok(())
+}
+
+fn main() -> ExitCode {
+    let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+    runtime.block_on(async {
+        let app = app::create();
+        // Kept until the end, when dropping it writes what's left...
+        let _logs = app.init_logging();
+        if let Err(error) = app.boot().await {
+            eprintln!("The application didn't boot: {error}");
+            return ExitCode::FAILURE;
+        }
+        app.scope(async || {
+            /* QUERIES */
+            match snippet().await {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(error) => {
+                    eprintln!("Error: {error}");
+                    ExitCode::FAILURE
+                }
+            }
+        })
+        .await
+    })
+}
+"###
+
+pub const GO_REWRITER: str = r###"// Turns a snippet into a Go program that runs it inside a project's application.
+//
+// Nexus runs this with `go run` in the project's directory, with the snippet on standard input:
+//
+//	rewrite.go <runner.go> <package of bootstrap> [-no-value]
+//
+// It prints the program. Only the standard library is used, so it runs with any project's Go.
+package main
+
+import (
+	"bytes"
+	"fmt"
+	"go/ast"
+	"go/parser"
+	"go/token"
+	"io"
+	"os"
+	"os/exec"
+	"sort"
+	"strconv"
+	"strings"
+)
+
+func main() {
+	if err := run(os.Args[1], os.Args[2], len(os.Args) > 3); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
+}
+
+func run(runnerPath, bootstrap string, noValue bool) error {
+	runner, err := os.ReadFile(runnerPath)
+	if err != nil {
+		return err
+	}
+	input, err := io.ReadAll(os.Stdin)
+	if err != nil {
+		return err
+	}
+
+	imports, code := splitImports(string(input))
+	body, unresolved, err := rewrite(code, noValue)
+	if err != nil {
+		return err
+	}
+	for _, name := range imported(imports) {
+		delete(unresolved, name)
+	}
+	found, err := findPackages(unresolved)
+	if err != nil {
+		return err
+	}
+	imports = append(imports, found...)
+
+	// The runner's own imports have names no snippet uses, so importing a package twice is fine...
+	program := strings.NewReplacer(
+		"/* BOOTSTRAP */", strconv.Quote(bootstrap),
+		"/* IMPORTS */", strings.Join(imports, "\n"),
+		"/* SNIPPET */", body,
+	).Replace(string(runner))
+	_, err = os.Stdout.WriteString(program)
+
+	return err
+}
+
+// splitImports takes the import declarations off the top of a snippet, leaving their lines blank so
+// the compiler's line numbers stay those of the editor.
+func splitImports(input string) (specs []string, code string) {
+	files := token.NewFileSet()
+	const header = "package p;"
+	file, err := parser.ParseFile(files, "", header+input, parser.ImportsOnly)
+	if err != nil || len(file.Decls) == 0 {
+		return nil, input
+	}
+	end := files.Position(file.Decls[len(file.Decls)-1].End()).Offset - len(header)
+	for _, spec := range file.Imports {
+		text := spec.Path.Value
+		if spec.Name != nil {
+			text = spec.Name.Name + " " + text
+		}
+		specs = append(specs, "import "+text)
+	}
+
+	rest := strings.TrimPrefix(strings.TrimLeft(input[end:], " \t"), ";")
+
+	return specs, strings.Repeat("\n", strings.Count(input[:end], "\n")) + rest
+}
+
+// imported returns the names that import lines define, guessing a path's last element.
+func imported(specs []string) (names []string) {
+	for _, spec := range specs {
+		fields := strings.Fields(spec)
+		if len(fields) == 3 {
+			names = append(names, fields[1])
+			continue
+		}
+		path, _ := strconv.Unquote(fields[1])
+		names = append(names, path[strings.LastIndex(path, "/")+1:])
+	}
+
+	return names
+}
+
+// rewrite passes the snippet's last value to nexusEmit, marks its variables as used, and returns
+// the names of the packages it needs.
+func rewrite(code string, noValue bool) (body string, unresolved map[string]bool, err error) {
+	files := token.NewFileSet()
+	const header = "package p; func _() {"
+	source := header + code + "\n}"
+	file, err := parser.ParseFile(files, "tinker", source, 0)
+	if err != nil {
+		return "", nil, fmt.Errorf("%s", strings.Replace(err.Error(), "tinker:1:", "tinker:1 near column ", 1))
+	}
+	if len(file.Decls) != 1 {
+		return "", nil, fmt.Errorf("tinker: a snippet is the body of a function, so it can't declare functions with a name")
+	}
+	block := file.Decls[0].(*ast.FuncDecl).Body
+	offset := func(pos token.Pos) int { return files.Position(pos).Offset - len(header) }
+
+	unresolved = map[string]bool{}
+	missing := map[*ast.Ident]bool{}
+	for _, ident := range file.Unresolved {
+		missing[ident] = true
+	}
+	ast.Inspect(block, func(node ast.Node) bool {
+		if selector, ok := node.(*ast.SelectorExpr); ok {
+			if ident, ok := selector.X.(*ast.Ident); ok && missing[ident] {
+				unresolved[ident.Name] = true
+			}
+		}
+
+		return true
+	})
+	for _, given := range []string{"ctx", "app"} {
+		delete(unresolved, given)
+	}
+
+	var declared, last []string
+	for index, statement := range block.List {
+		var names []string
+		switch statement := statement.(type) {
+		case *ast.AssignStmt:
+			if statement.Tok == token.DEFINE {
+				for _, left := range statement.Lhs {
+					names = append(names, left.(*ast.Ident).Name)
+				}
+			}
+		case *ast.DeclStmt:
+			if declaration, ok := statement.Decl.(*ast.GenDecl); ok && declaration.Tok == token.VAR {
+				for _, spec := range declaration.Specs {
+					for _, name := range spec.(*ast.ValueSpec).Names {
+						names = append(names, name.Name)
+					}
+				}
+			}
+		}
+		for _, name := range names {
+			if name == "_" {
+				continue
+			}
+			declared = append(declared, name)
+			if index == len(block.List)-1 {
+				last = append(last, name)
+			}
+		}
+	}
+
+	var tail strings.Builder
+	for _, name := range declared {
+		fmt.Fprintf(&tail, "_ = %s; ", name)
+	}
+	var final *ast.ExprStmt
+	if len(block.List) > 0 && !noValue {
+		final, _ = block.List[len(block.List)-1].(*ast.ExprStmt)
+	}
+	if final == nil {
+		fmt.Fprintf(&tail, "return nexusEmit(%s)", strings.Join(last, ", "))
+		if count := len(block.List); count > 0 {
+			if _, returns := block.List[count-1].(*ast.ReturnStmt); returns {
+				return code, unresolved, nil
+			}
+		}
+
+		return code + "\n" + tail.String(), unresolved, nil
+	}
+
+	start, end := offset(final.Pos()), offset(final.End())
+	marks := strings.TrimSuffix(tail.String(), " ")
+
+	return code[:start] + marks + "return nexusEmit(" + code[start:end] + ")" + code[end:], unresolved, nil
+}
+
+// findPackages finds an import for each name: the project's own packages first, then Laravel's,
+// then those of the standard library.
+func findPackages(names map[string]bool) (imports []string, err error) {
+	if len(names) == 0 {
+		return nil, nil
+	}
+
+	paths := map[string]string{}
+	for _, pattern := range []string{"./...", "go.laravel.com/...", "std"} {
+		list := exec.Command("go", "list", "-e", "-f", "{{.Name}} {{.ImportPath}}", pattern)
+		var problems bytes.Buffer
+		list.Stderr = &problems
+		output, err := list.Output()
+		if err != nil {
+			return nil, fmt.Errorf("%s%w", problems.String(), err)
+		}
+
+		// The shortest path wins, as with `slog` in log/slog and one deep inside a project...
+		lines := strings.Split(strings.TrimSpace(string(output)), "\n")
+		sort.SliceStable(lines, func(a, b int) bool { return len(lines[a]) < len(lines[b]) })
+		for _, line := range lines {
+			name, path, ok := strings.Cut(strings.TrimSpace(line), " ")
+			internal := pattern != "./..." && strings.Contains("/"+path+"/", "/internal/")
+			if _, taken := paths[name]; ok && names[name] && !taken && !internal && !strings.HasPrefix(path, "vendor/") {
+				paths[name] = path
+			}
+		}
+		if len(paths) == len(names) {
+			break
+		}
+	}
+
+	for name, path := range paths {
+		imports = append(imports, "import "+name+" "+strconv.Quote(path))
+	}
+	sort.Strings(imports)
+
+	return imports, nil
+}
+"###
+
+pub const GO_RUNNER: str = r###"// Generated by Nexus to run a snippet inside this project. It's never written to the project.
+package main
+
+import nexusContext "context"
+import nexusJSON "encoding/json"
+import nexusFmt "fmt"
+import nexusOS "os"
+import nexusSync "sync"
+import nexusTime "time"
+import nexusBootstrap /* BOOTSTRAP */
+import nexusLaravel "go.laravel.com"
+import nexusConsole "go.laravel.com/console"
+import nexusDB "go.laravel.com/db"
+/* IMPORTS */
+
+type nexusQuery struct {
+	SQL  string  `json:"sql"`
+	Time float64 `json:"time"`
+}
+
+var (
+	nexusApp     *nexusLaravel.App
+	nexusStarted nexusTime.Time
+	nexusLock    nexusSync.Mutex
+	nexusQueries = []nexusQuery{}
+)
+
+func main() {
+	if err := nexusRun(); err != nil {
+		nexusFmt.Fprintln(nexusOS.Stderr, "Error:", err)
+		nexusOS.Exit(1)
+	}
+}
+
+// nexusRun runs the snippet as one of the application's commands, so it gets what those get: the
+// project's logger, its .env and a context that Ctrl+C cancels.
+func nexusRun() (err error) {
+	options := nexusBootstrap.Options()
+	options.Commands = append(options.Commands[:len(options.Commands):len(options.Commands)], &nexusCommand{})
+	listener := options.QueryListener
+	options.QueryListener = func(ctx nexusContext.Context, query nexusDB.ExecutedQuery) {
+		nexusLock.Lock()
+		nexusQueries = append(nexusQueries, nexusQuery{query.SQL, nexusMilliseconds(query.Duration)})
+		nexusLock.Unlock()
+		if listener != nil {
+			listener(ctx, query)
+		}
+	}
+	app, err := nexusLaravel.New(options)
+	if err != nil {
+		return err
+	}
+	defer app.Close()
+
+	nexusApp = app
+	nexusOS.Args = []string{nexusOS.Args[0], nexusCommand{}.Name()}
+
+	return app.Run(nexusContext.Background())
+}
+
+type nexusCommand struct{}
+
+func (nexusCommand) Name() string        { return "nexus:tinker" }
+func (nexusCommand) Description() string { return "Run a snippet from Nexus" }
+
+func (nexusCommand) Run(ctx nexusContext.Context, _ *nexusConsole.Console) error {
+	nexusStarted = nexusTime.Now()
+
+	return nexusSnippet(ctx, nexusApp)
+}
+
+func nexusMilliseconds(duration nexusTime.Duration) float64 {
+	return float64(duration.Microseconds()) / 1000
+}
+
+// nexusEmit reports the snippet's value, or returns the error that came with it.
+func nexusEmit(values ...any) error {
+	elapsed := nexusMilliseconds(nexusTime.Since(nexusStarted))
+	if count := len(values); count > 1 {
+		err, failed := values[count-1].(error)
+		if failed {
+			return err
+		}
+		// A nil error says nothing about the value it came with...
+		if values[count-1] == nil {
+			values = values[:count-1]
+		}
+	}
+	var value any
+	switch len(values) {
+	case 0:
+	case 1:
+		value = values[0]
+	default:
+		value = values
+	}
+
+	report := map[string]any{"type": nexusFmt.Sprintf("%T", value), "ms": elapsed}
+	if value == nil {
+		report["type"] = "nil"
+	}
+	if text, err := nexusJSON.MarshalIndent(value, "", "  "); err == nil {
+		report["json"] = nexusJSON.RawMessage(text)
+		report["debug"] = string(text)
+	} else {
+		report["debug"] = nexusFmt.Sprintf("%+v", value)
+	}
+	nexusLock.Lock()
+	report["queries"] = nexusQueries
+	text, err := nexusJSON.Marshal(report)
+	nexusLock.Unlock()
+	if err != nil {
+		return err
+	}
+	nexusFmt.Printf("\n__NEXUS_OUT_START__%s__NEXUS_OUT_END__\n", text)
+
+	return nil
+}
+
+func nexusSnippet(ctx nexusContext.Context, app *nexusLaravel.App) error {
+	_, _ = ctx, app
+//line tinker:1
+/* SNIPPET */
+}
+"###

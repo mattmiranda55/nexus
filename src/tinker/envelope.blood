@@ -1,0 +1,304 @@
+/// A value as the window shows it: a tree, a table when it's a list of records, and the SQL that
+/// produced it.
+///
+/// PHP projects send it ready made, from `resources/tinker/serializer.php`. A Rust or Go value
+/// arrives as JSON and is shaped here, with the same limits.
+namespace nexus.tinker
+
+priv const MAX_DEPTH: u64 = 6
+priv const MAX_CHILDREN: u64 = 200
+priv const MAX_ROWS: u64 = 500
+priv const MAX_STRING: u64 = 20000
+
+pub struct Envelope {
+    pub type_name: str,
+    pub preview: str,
+    pub root: Node,
+    pub table: Option<Table> = .None,
+    pub queries: Vec<Query> = [],
+    /// How long the user's code took, without the project's boot.
+    pub ms: Option<f64> = .None,
+}
+
+@derive(Copy, Eq, Show)
+pub enum Kind { Null, Bool, Number, String, List, Assoc, Collection, Model, Object, Opaque }
+
+pub struct Node {
+    pub kind: Kind = .Null,
+    /// A scalar as text.
+    pub text: str = "",
+    pub class: str = "",
+    pub count: u64 = 0,
+    /// A string's full length, when `text` holds only its start.
+    pub length: u64 = 0,
+    pub entries: Vec<Child> = [],
+    /// There was more than is shown.
+    pub truncated: bool = false,
+    /// Too deep to go into.
+    pub collapsed: bool = false,
+    pub preview: str = "",
+}
+
+pub struct Child { pub key: str, pub node: Node }
+
+/// One value in a table, already text.
+@derive(Eq, Show)
+pub struct Cell {
+    pub kind: Kind = .Null,
+    pub text: str = "",
+}
+
+pub struct Table {
+    pub columns: Vec<str>,
+    pub rows: Vec<Vec<Cell>>,
+    /// How many there were, of which `rows` may be the first few.
+    pub count: u64,
+}
+
+pub struct Query {
+    pub sql: str,
+    pub bindings: Vec<Cell> = [],
+    pub ms: Option<f64> = .None,
+}
+
+pub fn Node.is_container(n: Node) -> bool { n.kind is .List | .Assoc | .Collection | .Model | .Object }
+
+/// What `resources/tinker/serializer.php` printed.
+fn from_php(payload: str) -> Envelope fails { std.json.Bad } {
+    let bytes = std.bytes.of_str(payload)
+    let root = std.json.Cursor.new(bytes.view_of())
+    let meta = root.field("meta")?
+    let table: Option<Table> = .None
+    if root.opt_field("table")? is .Some(found) { table = .Some(php_table(found)?) }
+    let ms: Option<f64> = .None
+    if root.opt_field("timing")? is .Some(timing) { ms = timing.opt_f64("ms")? }
+    Envelope {
+        type_name: meta.str_or("phpType", "")?
+        preview: meta.str_or("preview", "")?
+        root: php_node(root.field("root")?)?
+        table
+        queries: queries(root)?
+        ms
+    }
+}
+
+priv fn php_table(c: std.json.Cursor) -> Table fails { std.json.Bad } {
+    let columns: Vec<str> = []
+    let names = c.field("columns")?
+    while names.next_elem()? is .Some(name) { columns.push(name.as_str()?) }
+    let rows: Vec<Vec<Cell>> = []
+    let lines = c.field("rows")?
+    while lines.next_elem()? is .Some(line) {
+        let items = line
+        let row: Vec<Cell> = []
+        while items.next_elem()? is .Some(item) { row.push(cell(item)?) }
+        rows.push(row)
+    }
+    Table { columns, rows, count: c.u64_or("count", 0)? }
+}
+
+priv fn queries(c: std.json.Cursor) -> Vec<Query> fails { std.json.Bad } {
+    let out: Vec<Query> = []
+    let .Some(found) = c.opt_field("queries")? else { return out }
+    let list = found
+    while list.next_elem()? is .Some(one) {
+        let bindings: Vec<Cell> = []
+        if one.opt_field("bindings")? is .Some(given) {
+            let items = given
+            // PHP writes named bindings as an object...
+            if items.kind()? is .Array {
+                while items.next_elem()? is .Some(item) { bindings.push(cell(item)?) }
+            } else if items.kind()? is .Object {
+                while items.next_field()? is .Some(item) { bindings.push(cell(item.value)?) }
+            }
+        }
+        out.push(Query { sql: one.str_or("sql", "")?, bindings, ms: one.opt_f64("time")? })
+    }
+    out
+}
+
+priv fn kind_named(name: str) -> Kind {
+    match name {
+        "bool" => .Bool
+        "number" => .Number
+        "string" => .String
+        "list" => .List
+        "assoc" => .Assoc
+        "collection" => .Collection
+        "model" => .Model
+        "object" => .Object
+        "opaque" => .Opaque
+        _ => .Null
+    }
+}
+
+priv fn php_node(c: std.json.Cursor) -> Node fails { std.json.Bad } {
+    let node = Node {
+        kind: kind_named(c.str_or("kind", "null")?)
+        class: c.str_or("class", "")?
+        count: c.u64_or("count", 0)?
+        length: c.u64_or("length", 0)?
+        truncated: c.bool_or("truncated", false)?
+        collapsed: c.bool_or("collapsed", false)?
+        preview: c.str_or("preview", "")?
+    }
+    if c.opt_field("value")? is .Some(value) { node.text = cell(value)?.text.clone() }
+    if c.opt_field("entries")? is .Some(found) {
+        let list = found
+        while list.next_elem()? is .Some(one) {
+            node.entries.push(Child { key: one.str_or("key", "")?, node: php_node(one.field("node")?)? })
+        }
+    }
+    node
+}
+
+/// A value that goes in a table: scalars as they are, anything nested as a short preview.
+priv fn cell(c: std.json.Cursor) -> Cell fails { std.json.Bad } {
+    match c.kind()? {
+        .Null => Cell {}
+        .Bool => Cell { kind: .Bool, text: if c.as_bool()? { "true" } else { "false" } }
+        .Number => Cell { kind: .Number, text: std.text.from_utf8_lossy(c.raw()?) }
+        .Str => Cell { kind: .String, text: c.as_str()? }
+        .Array | .Object => Cell { kind: .String, text: preview(c)? }
+    }
+}
+
+/// A value from a compiled snippet, with `json` absent when it can't be turned into JSON.
+fn from_json(name: str, json: Option<std.json.Cursor>, debug: str, move found: Vec<Query>, ms: Option<f64>) -> Envelope
+    fails { std.json.Bad }
+{
+    let type_name = short_type(name)
+    let .Some(value) = json else {
+        let text = if debug.is_empty() { type_name.clone() } else { shortened(nexus.halves(debug, "\n").0, 120) }
+        return Envelope { type_name, preview: text.clone(), root: Node { kind: .Opaque, preview: text }, queries: found, ms }
+    }
+    let root = node(value, 0)?
+    if root.kind is .Assoc | .List { root.class = type_name.clone() }
+    Envelope { type_name, preview: preview(value)?, root, table: table(value)?, queries: found, ms }
+}
+
+/// `alloc::vec::Vec<app::models::user::User>` as `Vec<User>`.
+fn short_type(name: str) -> str {
+    let out = ""
+    let start: u64 = 0
+    for at in 0..name.len() + 1 {
+        let inside = at < name.len()
+            && (nexus.is_word(name.byte(at)) || name.byte(at) >= 128 || name.byte(at) == ':' || name.byte(at) == '{' || name.byte(at) == '}')
+        if inside { continue }
+        let part = nexus.cut(name, start, at)
+        let last = part.rfind("::") ?? 0
+        out.push(if part.contains("::") { nexus.cut(part, last + 2, part.len()) } else { part.clone() })
+        if at < name.len() { out.push(nexus.cut(name, at, at + 1)) }
+        start = at + 1
+    }
+    out
+}
+
+/// The first `limit` characters.
+fn shortened(text: str, limit: u64) -> str {
+    let end = after_chars(text, limit)
+    if end == text.len() { text.clone() } else { "${nexus.cut(text, 0, end)}…" }
+}
+
+/// Where the character after the first `limit` starts.
+priv fn after_chars(text: str, limit: u64) -> u64 {
+    let at: u64 = 0
+    let seen: u64 = 0
+    while at < text.len() && seen < limit {
+        at += std.text.scalar_len(text.byte(at))
+        seen += 1
+    }
+    if at > text.len() { text.len() } else { at }
+}
+
+priv fn length_of(c: std.json.Cursor) -> u64 fails { std.json.Bad } {
+    let count: u64 = 0
+    let all = c
+    if c.kind()? is .Object {
+        while all.next_field()? is .Some(_) { count += 1 }
+    } else {
+        while all.next_elem()? is .Some(_) { count += 1 }
+    }
+    count
+}
+
+priv fn preview(c: std.json.Cursor) -> str fails { std.json.Bad } {
+    match c.kind()? {
+        .Str => "\"${shortened(c.as_str()?, 120)}\""
+        .Array => "list[${length_of(c)?}]"
+        .Object => "object{${length_of(c)?}}"
+        _ => std.text.from_utf8_lossy(c.raw()?)
+    }
+}
+
+priv fn node(c: std.json.Cursor, depth: u64) -> Node fails { std.json.Bad } {
+    let kind = c.kind()?
+    if kind is .Str {
+        let text = c.as_str()?
+        let end = after_chars(text, MAX_STRING)
+        return Node { kind: .String, text: nexus.cut(text, 0, end), length: text.char_count(), truncated: end < text.len() }
+    }
+    if !(kind is .Array | .Object) {
+        let value = cell(c)?
+        return Node { kind: value.kind, text: value.text.clone() }
+    }
+    let out = Node { kind: if kind is .Array { .List } else { .Assoc }, count: length_of(c)? }
+    if depth >= MAX_DEPTH {
+        out.collapsed = true
+        out.preview = preview(c)?
+        return out
+    }
+    let all = c
+    if kind is .Object {
+        while out.entries.len() < MAX_CHILDREN && all.next_field()? is .Some(field) {
+            out.entries.push(Child { key: field.key_str()?, node: node(field.value, depth + 1)? })
+        }
+    } else {
+        while out.entries.len() < MAX_CHILDREN && all.next_elem()? is .Some(item) {
+            out.entries.push(Child { key: "${out.entries.len()}", node: node(item, depth + 1)? })
+        }
+    }
+    out.truncated = out.count > MAX_CHILDREN
+    out
+}
+
+/// The rows of a list of records, or `None` for anything else.
+priv fn table(c: std.json.Cursor) -> Option<Table> fails { std.json.Bad } {
+    if !(c.kind()? is .Array) { return .None }
+    let columns: Vec<str> = []
+    let rows: Vec<Vec<Cell>> = []
+    let count: u64 = 0
+    let all = c
+    while all.next_elem()? is .Some(record) {
+        if !(record.kind()? is .Object) { return .None }
+        count += 1
+        if count > MAX_ROWS { continue }
+        let row: Vec<Cell> = []
+        for _ in columns { row.push(Cell {}) }
+        let fields = record
+        while fields.next_field()? is .Some(field) {
+            let name = field.key_str()?
+            let at = columns.index_of(name) ?? columns.len()
+            if at == columns.len() {
+                columns.push(name)
+                row.push(Cell {})
+            }
+            row[at] = cell(field.value)?
+        }
+        rows.push(row)
+    }
+    if count == 0 { return .None }
+    // A column that a later record brought is empty in the ones before...
+    for row in mut rows { while row.len() < columns.len() { row.push(Cell {}) } }
+    .Some(Table { columns, rows, count })
+}
+
+/// What a compiled snippet reports (`resources/tinker/runner.rs` and `runner.go`).
+fn from_report(payload: str) -> (Envelope, str) fails { std.json.Bad } {
+    let bytes = std.bytes.of_str(payload)
+    let root = std.json.Cursor.new(bytes.view_of())
+    let debug = root.str_or("debug", "")?
+    // `null` is a value too, which isn't the same as an absent one...
+    let json = root.get_field("json")?
+    (from_json(root.field("type")?.as_str()?, json, debug, queries(root)?, root.opt_f64("ms")?)?, debug)
+}

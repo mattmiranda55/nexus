@@ -1,0 +1,81 @@
+/// Go: Laravel for Go has no tinker, so the snippet becomes the body of a `main` package that
+/// creates the project's application.
+///
+/// That package has to be inside the project's module to see its packages, `internal` ones
+/// included. Go's `-overlay` puts it there for the compiler alone, so nothing is written to the
+/// project.
+namespace nexus.tinker
+
+/// The folder the package seems to be in.
+priv const PACKAGE: str = "nexus_tinker"
+
+fn run_go(space: Space, code: str, stop: || -> bool, progress: |Stage| -> ()) -> Output
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { nexus.process.Failure }
+{
+    let .Some(go) = nexus.tools.find(space.machine, "go") else {
+        return failed("Couldn't find go. Install it from https://go.dev/dl to run code in a Go project.")
+    }
+    progress(.Building { line: "Compiling" })
+    let built = build_go(space, go, code, false, stop)?
+    // The compiler's complaint when the last expression is a call that returns nothing...
+    if built is .Err(said) && said.contains("used as value") { built = build_go(space, go, code, true, stop)? }
+    match built {
+        .Err(raw) => Output { raw: raw.clone() }
+        .Ok(program) => {
+            progress(.Running)
+            let done = nexus.process.run(space.program(program, [], "", RUN_LIMIT_MS), stop, |_line| {})?
+            compiled_output(done.stdout, done.stderr)
+        }
+    }
+}
+
+/// Compiles the snippet and returns the program, or what the compiler said.
+priv fn build_go(space: Space, go: str, code: str, no_value: bool, stop: || -> bool) -> Result<str, str>
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { nexus.process.Failure }
+{
+    let .Some(module) = module(nexus.read_lossy(nexus.join(space.folder, "go.mod")) ?? "") else {
+        return .Err("Error: go.mod doesn't name a module")
+    }
+    let folder = space.scratch("go")
+    make_dir(folder)?
+    let rewriter = nexus.join(folder, "rewrite.go")
+    let runner = nexus.join(folder, "runner.txt")
+    put(rewriter, GO_REWRITER)?
+    put(runner, GO_RUNNER)?
+    let args: Vec<str> = ["run", rewriter, runner, "$module/bootstrap"]
+    if no_value { args.push("-no-value") }
+    let rewritten = nexus.process.run(space.program(go, args, code, 0), stop, |_line| {})?
+    if !rewritten.ok {
+        let said = rewritten.stderr.trim_end()
+        return .Err((said.strip_suffix("exit status 1") ?? said.clone()).trim_end())
+    }
+    let main = nexus.join(folder, "main.txt")
+    let overlay = nexus.join(folder, "overlay.json")
+    put(main, rewritten.stdout)?
+    let source = nexus.join(nexus.join(space.folder, PACKAGE), "main.go")
+    put(overlay, "{\"Replace\":{${std.json.encode(source)}:${std.json.encode(main)}}}")?
+    let program = nexus.join(folder, if std.os.windows() { "tinker.exe" } else { "tinker" })
+    let build = space.program(go, ["build", "-buildvcs=false", "-overlay", overlay, "-o", program.clone(), "./$PACKAGE"], "", 0)
+    let built = nexus.process.run(build, stop, |_line| {})?
+    if built.ok { .Ok(program) } else { .Err(go_errors(built.stderr)) }
+}
+
+fn module(go_mod: str) -> Option<str> {
+    for line in go_mod.lines() {
+        let name = line.trim().strip_prefix("module ") ?? continue
+        return .Some(nexus.halves(name, "//").0.trim().trim_bytes(|b| b == 34))
+    }
+    .None
+}
+
+/// The compiler's errors, without the names of files that aren't there.
+fn go_errors(stderr: str) -> str {
+    let kept: Vec<str> = []
+    for line in stderr.lines() {
+        if line.starts_with("# ") && line.ends_with(PACKAGE) { continue }
+        let at = line.rfind("tinker:") ?? 0
+        let ours = at > 0 && (line.byte(at - 1) == '/' || line.byte(at - 1) == '\\')
+        kept.push(if ours { nexus.cut(line, at, line.len()) } else { line.clone() })
+    }
+    std.text.join(kept, "\n")
+}

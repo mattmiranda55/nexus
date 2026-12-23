@@ -1,0 +1,10 @@
+namespace nexus.tinker
+
+test "the bundled programs are the ones in resources" {
+    provide { std.sys.Host } {
+        assert std.sys.Fs.read_text("resources/tinker/serializer.php")? == SERIALIZER
+        assert std.sys.Fs.read_text("resources/tinker/runner.rs")? == RUST_RUNNER
+        assert std.sys.Fs.read_text("resources/tinker/rewrite.go")? == GO_REWRITER
+        assert std.sys.Fs.read_text("resources/tinker/runner.go")? == GO_RUNNER
+    }
+}

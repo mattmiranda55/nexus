@@ -1,0 +1,249 @@
+/// Splits PHP and Rust snippets into their statements.
+///
+/// This isn't a parser: it knows strings, comments, brackets and which keywords start something
+/// that isn't an expression, which is enough to find a snippet's last expression. Whatever it can't
+/// make sense of is left as it was typed, for the language itself to complain about.
+namespace nexus.tinker
+
+@derive(Copy, Eq)
+enum Syntax { Php, Rust }
+
+/// A statement, from its first character to past its last one that isn't a comment or a space.
+@derive(Copy, Eq, Show)
+struct Statement {
+    start: u64,
+    end: u64,
+    /// Whether a semicolon ended it, at `end`.
+    closed: bool,
+    expression: bool,
+}
+
+/// What `at` starts when that isn't code: a string or a comment, and where it ends.
+@derive(Copy, Eq)
+struct Opaque { end: u64, comment: bool }
+
+fn opaque(code: str, at: u64, syntax: Syntax) -> Option<Opaque> {
+    let b = code.byte(at)
+    if code.matches_at(at, "//") || (syntax is .Php && b == '#' && !code.matches_at(at, "#[")) {
+        return .Some(Opaque { end: code.find_from("\n", at) ?? code.len(), comment: true })
+    }
+    if code.matches_at(at, "/*") { return .Some(Opaque { end: block_comment(code, at, syntax), comment: true }) }
+    if syntax is .Php {
+        if b == '\'' || b == '"' || b == '`' { return .Some(Opaque { end: quoted(code, at, true), comment: false }) }
+        if code.matches_at(at, "<<<") { return heredoc(code, at) }
+        return .None
+    }
+    if b == '"' { return .Some(Opaque { end: quoted(code, at, false), comment: false }) }
+    if b == '\'' {
+        // A lifetime has no closing quote right after its one letter...
+        if at + 1 < code.len() && code.byte(at + 1) == '\\' { return .Some(Opaque { end: quoted(code, at, false), comment: false }) }
+        let after = at + 1 + if at + 1 < code.len() { std.text.scalar_len(code.byte(at + 1)) } else { 0 }
+        return if code.matches_at(after, "'") { .Some(Opaque { end: after + 1, comment: false }) } else { .None }
+    }
+    if (b == 'r' || b == 'b') && (at == 0 || !nexus.is_word(code.byte(at - 1))) { return raw_string(code, at) }
+    .None
+}
+
+/// Rust's block comments nest, PHP's don't.
+priv fn block_comment(code: str, from: u64, syntax: Syntax) -> u64 {
+    let depth: u64 = 1
+    let at = from + 2
+    while at < code.len() {
+        if code.matches_at(at, "*/") {
+            at += 2
+            depth -= 1
+            if depth == 0 { return at }
+        } else if syntax is .Rust && code.matches_at(at, "/*") {
+            at += 2
+            depth += 1
+        } else {
+            at += 1
+        }
+    }
+    code.len()
+}
+
+/// Past the quote that closes the one at `from`. PHP's `"{$a["b"]}"` has strings inside its braces.
+priv fn quoted(code: str, from: u64, braces: bool) -> u64 {
+    let quote = code.byte(from)
+    let at = from + 1
+    while at < code.len() {
+        let b = code.byte(at)
+        if b == '\\' {
+            at += 2
+        } else if b == quote {
+            return at + 1
+        } else if braces && quote != '\'' && code.matches_at(at, "{$$") {
+            at = braced(code, at)
+        } else {
+            at += 1
+        }
+    }
+    code.len()
+}
+
+priv fn braced(code: str, from: u64) -> u64 {
+    let depth: u64 = 0
+    let at = from
+    while at < code.len() {
+        let b = code.byte(at)
+        if b == '\'' || b == '"' {
+            at = quoted(code, at, true)
+            continue
+        }
+        if b == '{' { depth += 1 }
+        if b == '}' {
+            depth -= 1
+            if depth == 0 { return at + 1 }
+        }
+        at += 1
+    }
+    code.len()
+}
+
+priv fn heredoc(code: str, from: u64) -> Option<Opaque> {
+    let at = from + 3
+    while at < code.len() && (code.byte(at) == ' ' || code.byte(at) == '\'' || code.byte(at) == '"') { at += 1 }
+    let label = word_at(code, at)
+    if label.is_empty() { return .None }
+    let line = code.find_from("\n", at) ?? return .None
+    loop {
+        let start = line + 1
+        while start < code.len() && (code.byte(start) == ' ' || code.byte(start) == 9) { start += 1 }
+        if word_at(code, start) == label { return .Some(Opaque { end: start + label.len(), comment: false }) }
+        line = code.find_from("\n", start) ?? return .Some(Opaque { end: code.len(), comment: false })
+    }
+}
+
+/// `r"…"`, `r#"…"#`, `b"…"`, `br"…"` and `b'…'`.
+priv fn raw_string(code: str, from: u64) -> Option<Opaque> {
+    let at = from
+    if code.byte(at) == 'b' { at += 1 }
+    let raw = code.matches_at(at, "r")
+    if raw { at += 1 }
+    let marks = "\""
+    while raw && code.matches_at(at, "#") {
+        marks.push("#")
+        at += 1
+    }
+    if !raw && code.matches_at(at, "'") { return .Some(Opaque { end: quoted(code, at, false), comment: false }) }
+    if !code.matches_at(at, "\"") { return .None }
+    if !raw { return .Some(Opaque { end: quoted(code, at, false), comment: false }) }
+    let end = code.find_from(marks, at + 1) ?? return .Some(Opaque { end: code.len(), comment: false })
+    .Some(Opaque { end: end + marks.len(), comment: false })
+}
+
+fn word_at(code: str, at: u64) -> str {
+    let end = at
+    while end < code.len() && (nexus.is_word(code.byte(end)) || code.byte(end) >= 128) { end += 1 }
+    nexus.cut(code, at, end)
+}
+
+/// Where the next thing that isn't a space or a comment is.
+priv fn next_code(code: str, from: u64, syntax: Syntax) -> u64 {
+    let at = from
+    while at < code.len() {
+        if code.byte(at) <= ' ' {
+            at += 1
+            continue
+        }
+        let .Some(found) = opaque(code, at, syntax) else { break }
+        if !found.comment { break }
+        at = found.end
+    }
+    at
+}
+
+/// The snippet's statements, or `None` when its brackets don't match.
+fn statements(code: str, syntax: Syntax) -> Option<Vec<Statement>> {
+    let out: Vec<Statement> = []
+    let at = next_code(code, 0, syntax)
+    while at < code.len() {
+        if code.byte(at) == ';' {
+            at = next_code(code, at + 1, syntax)
+            continue
+        }
+        let one = statement(code, at, syntax)?
+        out.push(one)
+        at = next_code(code, if one.closed { one.end + 1 } else { one.end }, syntax)
+    }
+    .Some(out)
+}
+
+priv fn statement(code: str, start: u64, syntax: Syntax) -> Option<Statement> {
+    let first = word_at(code, start)
+    let after = next_code(code, start + first.len(), syntax)
+    let expression = match syntax {
+        .Php => php_expression(code, start, first, after)
+        .Rust => rust_expression(code, start, first, after)
+    }
+    let block = !expression || (syntax is .Rust && rust_block(code, start, first))
+    let depth: u64 = 0
+    let end = start
+    let at = start
+    while at < code.len() {
+        if opaque(code, at, syntax) is .Some(found) {
+            if !found.comment { end = found.end }
+            at = found.end
+            continue
+        }
+        let b = code.byte(at)
+        if syntax is .Php && code.matches_at(at, "?>") { return .None }
+        if b == ';' && depth == 0 { return .Some(Statement { start, end, closed: true, expression }) }
+        at += 1
+        if b <= ' ' { continue }
+        end = at
+        if b == '(' || b == '[' || b == '{' { depth += 1 }
+        if b == ')' || b == ']' || b == '}' {
+            if depth == 0 { return .None }
+            depth -= 1
+            if b == '}' && depth == 0 && block && !continues(code, next_code(code, at, syntax), syntax) {
+                return .Some(Statement { start, end, closed: false, expression })
+            }
+        }
+    }
+    if depth > 0 { .None } else { .Some(Statement { start, end, closed: false, expression }) }
+}
+
+/// Whether what follows a block still belongs to its statement.
+priv fn continues(code: str, at: u64, syntax: Syntax) -> bool {
+    if at >= code.len() { return false }
+    let word = word_at(code, at)
+    if syntax is .Php { return word == "else" || word == "elseif" || word == "catch" || word == "finally" || word == "while" }
+    word == "else" || code.matches_at(at, ".") || code.matches_at(at, "?")
+}
+
+priv fn php_expression(code: str, start: u64, word: str, after: u64) -> bool {
+    if code.matches_at(start, "{") || code.matches_at(start, "#[") || code.matches_at(start, "<") { return false }
+    let next = if after < code.len() { code.byte(after) } else { 0 }
+    match word.lower() {
+        "echo" | "return" | "break" | "continue" | "global" | "unset" | "const" | "goto" | "use" | "namespace"
+        | "declare" | "if" | "elseif" | "else" | "for" | "foreach" | "while" | "do" | "switch" | "try" | "class" | "abstract"
+        | "final" | "interface" | "trait" | "readonly" | "endif" | "endfor" | "endforeach" | "endwhile" | "endswitch"
+        | "case" | "default" => false
+        // `static $count = 0;`, but `static::count()` and `static fn () => 1`...
+        "static" => next != '$'
+        "enum" => !(nexus.is_letter(next) || next == '_')
+        // A closure has no name...
+        "function" => next == '(' || (next == '&' && code.matches_at(next_code(code, after + 1, .Php), "("))
+        _ => true
+    }
+}
+
+priv fn rust_expression(code: str, start: u64, word: str, after: u64) -> bool {
+    if code.matches_at(start, "#") { return false }
+    let next = word_at(code, after)
+    match word {
+        "let" | "use" | "fn" | "struct" | "enum" | "impl" | "static" | "type" | "mod" | "trait" | "extern" | "pub" | "macro_rules" => false
+        "const" => code.matches_at(after, "{")
+        "async" => next != "fn" && next != "unsafe"
+        "unsafe" => code.matches_at(after, "{")
+        _ => true
+    }
+}
+
+/// Expressions that end at their brace when nothing calls into them.
+priv fn rust_block(code: str, start: u64, word: str) -> bool {
+    if code.matches_at(start, "{") || code.matches_at(start, "'") { return true }
+    word == "if" || word == "match" || word == "loop" || word == "while" || word == "for" || word == "unsafe" || word == "async"
+}

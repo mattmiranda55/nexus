@@ -1,0 +1,255 @@
+/// Rust: Laravel for Rust has no tinker, so the snippet is compiled into a small program that
+/// depends on the project's library and boots its application.
+///
+/// The program lives in Nexus's data directory, not in the project, but builds with the project's
+/// lock file, profiles, patches and `target` directory. That way only the snippet is compiled when
+/// the project already is.
+namespace nexus.tinker
+
+priv const NAME: str = "nexus-tinker"
+
+@derive(std.Json)
+struct Metadata { packages: Vec<Package>, target_directory: str, workspace_root: str }
+
+@derive(std.Json)
+struct Package { name: str, manifest_path: str, targets: Vec<Target> = [], dependencies: Vec<Dependency> = [] }
+
+@derive(std.Json)
+struct Target { kind: Vec<str> = [] }
+
+@derive(std.Json)
+struct Dependency {
+    name: str,
+    rename: Option<str> = .None,
+    /// `dev` or `build`, or nothing for the kind that matters here.
+    kind: Option<str> = .None,
+    target: Option<str> = .None,
+    optional: bool = false,
+    source: Option<str> = .None,
+    path: Option<str> = .None,
+    features: Vec<str> = [],
+}
+
+fn run_rust(space: Space, code: str, stop: || -> bool, progress: |Stage| -> ()) -> Output
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { nexus.process.Failure }
+{
+    progress(.Building { line: "Reading the project" })
+    let .Some(cargo) = nexus.tools.find(space.machine, "cargo") else {
+        return failed("Couldn't find cargo. Install Rust from https://rustup.rs to run code in a Rust project.")
+    }
+    let asked = nexus.process.run(space.program(cargo, ["metadata", "--no-deps", "--format-version", "1"], "", 0), stop, |_line| {})?
+    if !asked.ok { return failed(asked.stderr.trim()) }
+    let read = try std.json.decode<Metadata>(asked.stdout)
+    let metadata = match read { .Ok(m) => m.clone(), .Err(_) => return failed("Couldn't read Cargo's metadata") }
+    let .Some(app) = package_in(metadata, space.folder) else { return failed("Cargo doesn't list this folder as a package") }
+
+    let scratch = space.scratch("rust-${folder_id(space.folder)}")
+    if prepare(space, metadata, app, code, scratch)? is .Some(problem) { return failed(problem) }
+
+    progress(.Building { line: "Compiling" })
+    let build = space.program(cargo, ["build", "--manifest-path", nexus.join(scratch, "Cargo.toml")], "", 0)
+    build.env.push("CARGO_TARGET_DIR=${metadata.target_directory}")
+    build.env.push("CARGO_TERM_COLOR=never")
+    let done = nexus.process.run(build, stop, |line| {
+        let said = line.trim()
+        if is_progress(said) { progress(.Building { line: said }) }
+    })?
+    if !done.ok { return Output { raw: rust_errors(done.stderr) } }
+
+    progress(.Running)
+    let program = nexus.join(nexus.join(metadata.target_directory, "debug"), if std.os.windows() { "$NAME.exe" } else { NAME })
+    let ran = nexus.process.run(space.program(program, [], "", RUN_LIMIT_MS), stop, |_line| {})?
+    compiled_output(ran.stdout, ran.stderr)
+}
+
+priv fn is_progress(line: str) -> bool {
+    for verb in ["Compiling", "Downloading", "Downloaded", "Updating", "Blocking", "Locking"] { if line.starts_with(verb) { return true } }
+    false
+}
+
+/// One folder for each project, so switching between two doesn't make Cargo resolve again.
+priv fn folder_id(folder: str) -> str {
+    let digest = std.crypto.sha256(std.bytes.of_str(folder).view_of())
+    let out = ""
+    for i in 0u64..8 { out.push_hex_u64(digest[i].to_u64(), 2) }
+    out
+}
+
+priv fn package_in(m: Metadata, folder: str) -> Option<Package> needs { std.sys.Fs } {
+    let wanted = nexus.join(folder, "Cargo.toml")
+    let real = std.sys.Fs.resolve(wanted) ?? wanted.clone()
+    for one in m.packages {
+        if one.manifest_path == wanted || (std.sys.Fs.resolve(one.manifest_path) ?? "") == real { return .Some(one.clone()) }
+    }
+    .None
+}
+
+/// Writes the generated package, or tells what is in the way.
+priv fn prepare(space: Space, m: Metadata, app: Package, code: str, scratch: str) -> Option<str>
+    needs { std.sys.Fs } fails { nexus.process.Failure }
+{
+    // Whatever the library is called, the dependency's name makes it `app` in the runner...
+    let library = false
+    for target in app.targets { for kind in target.kind { if kind.ends_with("lib") { library = true } } }
+    if !library {
+        return .Some("The project has no library, so there's no application to boot. New Laravel projects have a src/lib.rs.")
+    }
+    let database: Option<bool> = .None
+    for one in app.dependencies {
+        if one.name != "laravel-rust" || one.kind is .Some(_) { continue }
+        database = .Some(false)
+        for feature in one.features { if feature.starts_with("database") { database = .Some(true) } }
+    }
+    let .Some(queries) = database else { return .Some("The project doesn't depend on laravel-rust") }
+    let root = nexus.read_lossy(nexus.join(m.workspace_root, "Cargo.toml")) ?? ""
+    let made = manifest(app, space.folder, m.workspace_root, root)
+    let text = match made { .Ok(t) => t.clone(), .Err(problem) => return .Some(problem.clone()) }
+    let models = nexus.is_file(nexus.join(space.folder, "src/models.rs")) || nexus.is_file(nexus.join(space.folder, "src/models/mod.rs"))
+
+    make_dir(nexus.join(scratch, "src"))?
+    put_if_changed(nexus.join(scratch, "Cargo.toml"), text)?
+    put_if_changed(nexus.join(scratch, "src/main.rs"), rust_main(models, queries))?
+    // The snippet always, so that running the same code twice runs it twice...
+    put(nexus.join(scratch, "src/snippet.rs"), snippet(code))?
+    // The project's versions, so nothing it already compiled is compiled again...
+    let lock = try nexus.read_lossy(nexus.join(m.workspace_root, "Cargo.lock"))
+    if lock is .Ok(versions) { put(nexus.join(scratch, "Cargo.lock"), versions)? }
+    .None
+}
+
+priv fn put_if_changed(path: str, contents: str) needs { std.sys.Fs } fails { nexus.process.Failure } {
+    if (nexus.read_lossy(path) ?? "") != contents { put(path, contents)? }
+}
+
+/// The compiler's errors, without the build's progress and with the snippet's file by its name in
+/// the window.
+fn rust_errors(stderr: str) -> str {
+    let kept: Vec<str> = []
+    let started = false
+    for line in stderr.lines() {
+        started = started || line.starts_with("error")
+        if started && !line.contains(NAME) && !line.starts_with("For more information about") { kept.push(line.clone()) }
+    }
+    // Cargo's own errors may be about the generated package, which is still better than nothing...
+    let text = if kept.is_empty() { stderr.clone() } else { std.text.join(kept, "\n") }
+    let out: Vec<str> = []
+    for line in text.trim_end().split("\n") { out.push(without_snippet_path(line)) }
+    std.text.join(out, "\n")
+}
+
+priv fn without_snippet_path(line: str) -> str {
+    let at = line.find("snippet.rs") ?? return line.clone()
+    if at == 0 || !(line.byte(at - 1) == '/' || line.byte(at - 1) == '\\') { return line.clone() }
+    let start = at
+    while start > 0 && line.byte(start - 1) > ' ' { start -= 1 }
+    "${nexus.cut(line, 0, start)}tinker${nexus.cut(line, at + 10, line.len())}"
+}
+
+fn manifest(app: Package, folder: str, workspace: str, root: str) -> Result<str, str> {
+    // Its own workspace: the data directory may be inside someone else's...
+    let out = "[package]\nname = \"$NAME\"\nversion = \"0.0.0\"\nedition = \"2024\"\npublish = false\n\n[workspace]\n\n[dependencies]\n"
+    out.push("app = { package = ${toml_text(app.name)}, path = ${toml_text(path_text(folder))} }\n")
+    let named: Vec<str> = []
+    // The project's own, so that a snippet can use the same crates as its code...
+    for one in app.dependencies {
+        if one.kind is .Some(_) || one.target is .Some(_) || one.optional { continue }
+        let name = one.rename ?? one.name.clone()
+        match same_dependency(one) {
+            .Ok(table) => out.push("${toml_key(name)} = $table\n")
+            .Err(problem) => return .Err(problem.clone())
+        }
+        named.push(name.clone())
+    }
+    for name in ["serde", "serde_json", "tokio"] { if !named.contains(name) { out.push("$name = \"*\"\n") } }
+
+    // Only the root of a workspace has these...
+    let parsed = try toml.parse(root)
+    let doc = match parsed { .Ok(d) => d.clone(), .Err(e) => return .Err("Couldn't read Cargo.toml: ${e.msg}") }
+    for name in ["profile", "patch"] {
+        let .Some(table) = doc.get(name) else { continue }
+        let .Table(entries) = table else { continue }
+        for entry in entries { out.push("\n[$name.${toml_key(entry.key)}]\n${toml_entries(entry.value, workspace, name == "patch")}") }
+    }
+    .Ok(out)
+}
+
+/// The crate the project depends on, from the same place.
+fn same_dependency(one: Dependency) -> Result<str, str> {
+    let parts: Vec<str> = []
+    // With a `package`, the key becomes the crate's name, which isn't the library's otherwise...
+    if one.rename is .Some(_) { parts.push("package = ${toml_text(one.name)}") }
+    // The project's own dependency turns its features on for the whole build...
+    parts.push("default-features = false")
+    let source = one.source ?? ""
+    if one.path is .Some(path) {
+        parts.push("path = ${toml_text(path_text(path))}")
+    } else if source.starts_with("git+") {
+        let git = nexus.halves(nexus.cut(source, 4, source.len()), "#").0
+        let (url, query) = nexus.halves(git, "?")
+        parts.push("git = ${toml_text(url)}")
+        if !query.is_empty() {
+            let (key, reference) = nexus.halves(query, "=")
+            if key != "rev" && key != "branch" && key != "tag" { return .Err("Couldn't tell which version of ${one.name} $git is") }
+            parts.push("$key = ${toml_text(reference.replace("%2F", "/"))}")
+        }
+    } else {
+        // Any version: the copied lock file picks the one the project already uses...
+        parts.push("version = \"*\"")
+    }
+    .Ok("{ ${std.text.join(parts, ", ")} }")
+}
+
+/// Backslashes would be escapes in TOML's basic strings, and Cargo accepts forward ones anywhere.
+priv fn path_text(path: str) -> str { if std.os.windows() { path.replace("\\", "/") } else { path.clone() } }
+
+priv fn toml_text(text: str) -> str { toml.format_toml_string(text) }
+
+priv fn toml_key(key: str) -> str { if toml.is_valid_bare_key(key) { key.clone() } else { toml_text(key) } }
+
+/// A table's entries, one on each line.
+priv fn toml_entries(table: toml.Value, base: str, paths: bool) -> str {
+    let out = ""
+    if table is .Table(entries) {
+        for entry in entries { out.push("${toml_key(entry.key)} = ${toml_value(entry.key, entry.value, base, paths)}\n") }
+    }
+    out
+}
+
+/// A value on one line. The paths in a patch are relative to the project, which the generated
+/// package isn't in.
+priv fn toml_value(key: str, value: toml.Value, base: str, paths: bool) -> str {
+    match value {
+        .Table(entries) => {
+            let parts: Vec<str> = []
+            for entry in entries { parts.push("${toml_key(entry.key)} = ${toml_value(entry.key, entry.value, base, paths)}") }
+            "{ ${std.text.join(parts, ", ")} }"
+        }
+        .Array(items) => "[${std.text.join([toml_value("", item, base, paths) for item in items], ", ")}]"
+        .Str(text) => toml_text(if paths && key == "path" { path_text(nexus.join(base, text)) } else { text.clone() })
+        // Numbers, booleans and dates are written the way JSON writes them...
+        _ => toml.encode_json(value, false).trim_bytes(|b| b == 34)
+    }
+}
+
+priv fn rust_main(models: bool, database: bool) -> str {
+    let queries = if database {
+        "laravel::db::listen(|query| {\n                let ms = query.elapsed.as_secs_f64() * 1000.0;\n                nexus::QUERIES.lock().unwrap().push(serde_json::json!({ \"sql\": query.sql, \"time\": ms }));\n            });"
+    } else {
+        ""
+    }
+    RUST_RUNNER.replace("/* MODELS */", if models { "use app::models::*;" } else { "" }).replace("/* QUERIES */", queries)
+}
+
+/// The code as a block whose value is its last expression.
+///
+/// A last expression with a semicolon would make the value `()`, and leaving it out is easy to
+/// forget in a console, so it's dropped. The braces share a line with the code, which keeps the
+/// compiler's line numbers those of the editor.
+fn snippet(typed: str) -> str {
+    let code = typed.trim_end()
+    if statements(code, .Rust) is .Some(all) && !all.is_empty() {
+        let last = all[all.len() - 1]
+        if last.closed && last.expression { code = "${nexus.cut(code, 0, last.end)}${nexus.cut(code, last.end + 1, code.len())}" }
+    }
+    "{ $code\n}"
+}
