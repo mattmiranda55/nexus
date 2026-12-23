@@ -32,6 +32,10 @@ pub fn has(haystack: str, needle: str) -> bool { haystack.lower().contains(needl
 
 pub fn is_word(b: u8) -> bool { (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 95 }
 
+pub fn is_digit(b: u8) -> bool { b >= 48 && b <= 57 }
+
+pub fn is_letter(b: u8) -> bool { is_word(b) && !is_digit(b) && b != 95 }
+
 /// `2026-12-01 09:30:00` in UTC, the way Laravel writes a timestamp column.
 pub fn timestamp() -> str needs { std.sys.Clock } {
     std.time.format_civil(std.time.utc(std.sys.Clock.wall()), "%Y-%m-%d %H:%M:%S")

@@ -1,0 +1,99 @@
+/// One record of a Laravel log.
+namespace nexus.logs
+
+/// Monolog's levels, which the Rust and Go loggers' levels are a subset of (plus `Trace`), from
+/// least to most severe.
+@derive(Copy, Eq, Ord, Show)
+pub enum Level { Trace, Debug, Info, Notice, Warning, Error, Critical, Alert, Emergency }
+
+/// The most severe first.
+pub const LEVELS: [Level; 9] = [.Emergency, .Alert, .Critical, .Error, .Warning, .Notice, .Info, .Debug, .Trace]
+
+pub fn Level.name(l: Level) -> str {
+    match l {
+        .Trace => "trace"
+        .Debug => "debug"
+        .Info => "info"
+        .Notice => "notice"
+        .Warning => "warning"
+        .Error => "error"
+        .Critical => "critical"
+        .Alert => "alert"
+        .Emergency => "emergency"
+    }
+}
+
+pub fn level_named(name: str) -> Option<Level> {
+    let wanted = name.lower()
+    if wanted == "warn" { return .Some(.Warning) }
+    for one in LEVELS { if one.name() == wanted { return .Some(one) } }
+    .None
+}
+
+/// Errors and everything worse.
+pub fn Level.is_error(l: Level) -> bool { l >= Level.Error }
+
+/// A place in the source that a log line names.
+@derive(Eq, Show)
+pub struct Frame {
+    pub file: str,
+    pub line: u64,
+}
+
+/// Rust's locations are relative to the project; PHP's and Go's are absolute.
+pub fn Frame.path(f: Frame, project: str) -> str {
+    let drive = f.file.len() > 1 && f.file.byte(1) == 58
+    if drive || nexus.is_absolute(f.file) { f.file.clone() } else { nexus.join(project, f.file) }
+}
+
+/// One log record, with the lines (a stack trace, structured fields) that belong to it.
+@derive(Eq, Show)
+pub struct Entry {
+    /// Stays with the entry while older ones are dropped, unlike its position.
+    pub id: u64 = 0,
+    pub time: str = "",
+    pub level: Level = .Info,
+    /// PHP's environment, or the Rust target or span the record came from.
+    pub source: str = "",
+    pub message: str = "",
+    pub details: Vec<str> = [],
+    pub frames: Vec<Frame> = [],
+}
+
+pub fn Entry.matches(e: Entry, search: str) -> bool {
+    let needle = search.trim().lower()
+    if needle.is_empty() || e.message.lower().contains(needle) || e.source.lower().contains(needle) { return true }
+    if e.time.lower().contains(needle) { return true }
+    for line in e.details { if line.lower().contains(needle) { return true } }
+    false
+}
+
+/// The entry as text, for the clipboard.
+pub fn Entry.text(e: Entry) -> str {
+    let out = "[${e.time}] ${e.level.name().upper()}: ${e.message}"
+    for line in e.details { out.push("\n$line") }
+    out
+}
+
+/// The time a set of entries covers, to find them again among the others. Timestamps from one log
+/// share a format that sorts as text, which keeps this free of time zones.
+@derive(Eq, Show)
+pub struct TimeWindow {
+    pub from: str,
+    pub to: str,
+}
+
+pub fn window_of(entries: Vec<Entry>) -> Option<TimeWindow> {
+    let from = ""
+    let to = ""
+    for e in entries {
+        if e.time.is_empty() { continue }
+        if from.is_empty() || e.time < from { from = e.time.clone() }
+        if e.time > to { to = e.time.clone() }
+    }
+    if to.is_empty() { .None } else { .Some(TimeWindow { from, to }) }
+}
+
+pub fn TimeWindow.contains(w: TimeWindow, e: Entry) -> bool {
+    !e.time.is_empty() && e.time >= w.from && e.time <= w.to
+}

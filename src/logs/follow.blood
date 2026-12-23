@@ -1,0 +1,112 @@
+/// Follows a project's newest log.
+///
+/// It polls: the file is written by another program, often on a mounted or synced folder where
+/// change notifications don't arrive, and a `stat` every 250 ms costs nothing.
+namespace nexus.logs
+
+pub const POLL_MS: i64 = 250
+
+/// Looking for a newer file reads a directory, so it happens on every eighth poll.
+priv const LOOK_EVERY: u64 = 8
+priv const BACKFILL: u64 = 262144
+priv const CHUNK: u64 = 1048576
+
+@derive(Eq, Show)
+pub enum Update {
+    /// A log was found, or a newer one took over, with its recent text.
+    Opened { path: str, recent: str },
+    /// The log was emptied or replaced.
+    Reset,
+    /// Whole lines that were appended.
+    Text { text: str },
+    Missing,
+}
+
+/// Where following got to. `poll` moves it on.
+pub struct Follower {
+    priv project: str,
+    priv path: Option<str> = .None,
+    priv offset: u64 = 0,
+    /// The start of a line whose end hasn't been written.
+    priv partial: Vec<u8> = [],
+    priv tick: u64 = 0,
+    priv reported_missing: bool = false,
+}
+
+pub fn Follower.new(project: str) -> Follower { Follower { project: project.clone() } }
+
+/// What happened to the log since the last call. Meant to be called every [[POLL_MS]].
+pub fn Follower.poll(mut f: Follower) -> Vec<Update> needs { std.sys.Fs } {
+    let updates: Vec<Update> = []
+    if f.path is .None || f.tick % LOOK_EVERY == 0 { f.look(mut updates) }
+    f.tick += 1
+    if f.path is .Some(path) {
+        let read = try f.read(path.clone())
+        match read {
+            .Ok(more) => updates.append_cloned(more),
+            // Deleted, or briefly locked while it's rotated on Windows...
+            .Err(_) => f.path = .None,
+        }
+    }
+    if f.path is .None && !f.reported_missing {
+        f.reported_missing = true
+        updates.push(.Missing)
+    }
+    updates
+}
+
+priv fn Follower.look(mut f: Follower, mut updates: Vec<Update>) needs { std.sys.Fs } {
+    let found = files(f.project)
+    let newest: Option<str> = if found.is_empty() { .None } else { .Some(found[0].path.clone()) }
+    if newest == f.path { return }
+    let .Some(path) = newest else {
+        f.path = .None
+        return
+    }
+    let opened = try f.open_at_end(path)
+    if opened is .Ok(recent) {
+        f.reported_missing = false
+        updates.push(.Opened { path: path.clone(), recent: recent.clone() })
+    }
+}
+
+priv fn Follower.open_at_end(mut f: Follower, path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let length = nexus.size(path)?
+    let from = if length > BACKFILL { length - BACKFILL } else { 0 }
+    let bytes = read_bytes(path, from, length)?.view_of().to_vec()
+    // A partial last line is left for the next read, so the text ends where one starts...
+    let whole = after_last_newline(bytes)
+    let text = std.text.from_utf8_lossy(bytes.view_range(0, whole))
+    f.path = .Some(path.clone())
+    f.offset = from + whole
+    f.partial = []
+    from_first_header(text, from > 0)
+}
+
+priv fn Follower.read(mut f: Follower, path: str) -> Vec<Update> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let updates: Vec<Update> = []
+    let length = nexus.size(path)?
+    if length < f.offset {
+        f.offset = 0
+        f.partial = []
+        updates.push(.Reset)
+    }
+    if length > f.offset {
+        let to = if length > f.offset + CHUNK { f.offset + CHUNK } else { length }
+        let bytes = read_bytes(path, f.offset, to)?
+        f.offset += bytes.len()
+        f.partial.push_bytes(bytes.view_of())
+        let whole = after_last_newline(f.partial)
+        if whole > 0 {
+            updates.push(.Text { text: std.text.from_utf8_lossy(f.partial.view_range(0, whole)) })
+            f.partial.drop_front(whole)
+        }
+    }
+    updates
+}
+
+priv fn after_last_newline(bytes: Vec<u8>) -> u64 {
+    let end = bytes.len()
+    while end > 0 && bytes[end - 1] != 10 { end -= 1 }
+    end
+}

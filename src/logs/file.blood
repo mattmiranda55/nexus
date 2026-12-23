@@ -1,0 +1,125 @@
+/// Finding a project's log and reading it back.
+namespace nexus.logs
+
+/// How much of the end of a log a search reads.
+priv const SEARCHED: u64 = 8388608
+
+/// The most log a single tinker run shows.
+priv const DELTA: u64 = 200000
+
+pub struct LogFile {
+    pub path: str,
+    pub size: u64,
+    /// Nanoseconds since 1970.
+    pub modified: i64,
+}
+
+/// The project's Laravel logs, newest first: `laravel.log` and the daily files of all three
+/// languages, whose names differ in one character (`laravel-2026-01-31.log`, or
+/// `laravel.2026-01-31.log` from Rust).
+pub fn files(project: str) -> Vec<LogFile> needs { std.sys.Fs } {
+    let found: Vec<LogFile> = []
+    for folder in ["storage/logs", "app/storage/logs"] {
+        let directory = nexus.join(project, folder)
+        for entry in std.sys.Fs.list(directory) ?? [] {
+            let name = entry.name.lower()
+            if !name.starts_with("laravel") || !name.ends_with(".log") { continue }
+            let path = nexus.join(directory, entry.name)
+            if nexus.stat(path) is .Some(s) && s.kind is .File {
+                found.push(LogFile { path, size: s.len, modified: s.modified.ns })
+            }
+        }
+    }
+    found.sort_by(|a, b| match b.modified.cmp(a.modified) { .Equal => b.path.cmp(a.path), order => order })
+    found
+}
+
+/// Up to `limit` of the newest entries at `level` or worse that contain `search`, oldest first.
+pub fn read_recent(file: str, level: Option<Level>, search: str, limit: u64) -> Vec<Entry>
+    needs { std.sys.Fs } fails { std.sys.IoError }
+{
+    let length = nexus.size(file)?
+    let from = if length > SEARCHED { length - SEARCHED } else { 0 }
+    let kept: Vec<Entry> = []
+    for entry in parse(from_first_header(read_range(file, from, length)?, from > 0)) {
+        let severe = if level is .Some(least) { entry.level >= least } else { true }
+        if severe && entry.matches(search) { kept.push(entry.clone()) }
+    }
+    if kept.len() > limit { kept.drop_front(kept.len() - limit) }
+    kept
+}
+
+/// `text` without the part of an entry it starts in the middle of.
+fn from_first_header(text: str, cut: bool) -> str {
+    if !cut { return text.clone() }
+    let at = (text.find("\n") ?? return text.clone()) + 1
+    while at < text.len() {
+        let end = text.find_from("\n", at) ?? text.len()
+        let first = parse(nexus.cut(text, at, end))
+        if !first.is_empty() && !first[0].time.is_empty() { return nexus.cut(text, at, text.len()) }
+        at = end + 1
+    }
+    text.clone()
+}
+
+fn read_bytes(path: str, from: u64, to: u64) -> std.bytes.Bytes needs { std.sys.Fs } fails { std.sys.IoError } {
+    let file = std.sys.Fs.open(path, .Read)?
+    let bytes = std.bytes.Bytes.new()
+    let read = try {
+        let at = from
+        while at < to {
+            let count = std.sys.Fs.read_at(file, at, to - at, mut bytes)?
+            if count == 0 { break }
+            at += count
+        }
+    }
+    std.sys.Fs.close_quiet(move file)
+    read?
+    bytes
+}
+
+priv fn read_range(path: str, from: u64, to: u64) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.text.from_utf8_lossy(read_bytes(path, from, to)?.view_of())
+}
+
+/// Where the project's log ended at some moment, to read what was written since.
+pub struct Mark { priv newest: Option<(str, u64)> }
+
+pub fn Mark.now(project: str) -> Mark needs { std.sys.Fs } {
+    let found = files(project)
+    Mark { newest: if found.is_empty() { .None } else { .Some((found[0].path.clone(), found[0].size)) } }
+}
+
+pub fn Mark.entries_since(m: Mark, project: str) -> Vec<Entry> needs { std.sys.Fs } {
+    let found = files(project)
+    if found.is_empty() { return [] }
+    let newest = found[0].clone()
+    // The first line of a new day, or of a project that hadn't logged before, starts at 0...
+    let from: u64 = 0
+    if m.newest is .Some(was) && was.0 == newest.path { from = was.1 }
+    // A log that shrank was cleared or replaced, and what it holds now can't be told apart...
+    if newest.size <= from { return [] }
+    let to = if newest.size > from + DELTA { from + DELTA } else { newest.size }
+    parse(read_range(newest.path, from, to) ?? "")
+}
+
+/// Empties a log without replacing it, so the app that writes to it carries on.
+pub fn clear(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let file = std.sys.Fs.open(path, .WriteOnly)?
+    let cut = try std.sys.Fs.truncate(file, 0)
+    std.sys.Fs.close_quiet(move file)
+    cut?
+}
+
+/// Rust and Go projects log to the terminal alone by default. This adds the daily file to the
+/// channels in the project's `.env`, and returns whether that changed anything.
+pub fn enable_daily_file(project: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let .Some(env) = nexus.env_file.open(project)? else {
+        fail std.sys.io(.NotFound, nexus.join(project, ".env"))
+    }
+    let set = env.get("LOG_CHANNEL") ?? ""
+    let current = if set.is_empty() { "stderr" } else { set.clone() }
+    for channel in current.split(",") { if channel.trim() == "daily" { return false } }
+    env.set([("LOG_CHANNEL", "$current,daily")])?
+    true
+}

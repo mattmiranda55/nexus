@@ -1,0 +1,107 @@
+namespace nexus.logs
+
+priv fn one(text: str) -> Entry {
+    let entries = parse(text)
+    assert entries.len() == 1
+    entries[0].clone()
+}
+
+priv fn at(file: str, line: u64) -> Frame { Frame { file: file.clone(), line } }
+
+test "it reads monolog's lines with their stack" {
+    let entries = parse("[2026-07-19 12:00:00] local.ERROR: Boom\nStack trace:\n#0 /app/foo.php(12): bar()\n#1 C:\\app\\baz.php(34): qux()\n[previous exception] [object] (X(code: 0): no at /a/b.php:7)\n[2026-07-19 12:00:01] local.INFO: Recovered\n")
+    assert entries.len() == 2
+    assert entries[0].level is .Error
+    assert entries[0].source == "local"
+    assert entries[0].time == "2026-07-19 12:00:00"
+    assert entries[0].message == "Boom"
+    assert entries[0].details.len() == 4
+    assert entries[0].frames == [at("/app/foo.php", 12), at("C:\\app\\baz.php", 34), at("/a/b.php", 7)]
+    assert entries[1].level is .Info
+    assert entries[1].message == "Recovered"
+}
+
+test "it reads tracing's lines" {
+    let entry = one("2026-11-25T15:02:58.476885Z ERROR request{id=4b method=GET path=/u/1 route=\"/u/{user}\"}: laravel::errors: No such file type=\"core::io::error::Error\" location=src/http/reports.rs:42:31\n")
+    assert entry.level is .Error
+    assert entry.source == "laravel::errors"
+    assert entry.time == "2026-11-25T15:02:58.476885Z"
+    assert entry.message.starts_with("No such file type=")
+    assert entry.details == ["request{id=4b method=GET path=/u/1 route=\"/u/{user}\"}"]
+    assert entry.frames == [at("src/http/reports.rs", 42)]
+}
+
+test "tracing targets are found without spans and behind several" {
+    assert tracing_parts("app::users: Looking up: x") == TracingParts { spans: "", target: "app::users", message: "Looking up: x" }
+    assert tracing_parts("job{id=1}:step{n=2}: app: go") == TracingParts { spans: "job{id=1}:step{n=2}", target: "app", message: "go" }
+    assert tracing_parts("request{route=/u/{user}}: app: go") == TracingParts { spans: "request{route=/u/{user}}", target: "app", message: "go" }
+    assert tracing_parts("no target here") == TracingParts { spans: "", target: "", message: "no target here" }
+}
+
+test "it reads slog's lines" {
+    let entry = one("time=2026-11-10T03:54:02.031Z level=ERROR msg=\"panic: index out of range\" method=GET location=/srv/app/reports.go:27 stack=\"goroutine 34 [running]:\\nmain.x()\\n\\t/srv/app/main.go:9 +0x1d\\n\" id=0b\n")
+    assert entry.level is .Error
+    assert entry.message == "panic: index out of range"
+    assert entry.details[0] == "method=GET"
+    assert entry.details[1] == "location=/srv/app/reports.go:27"
+    assert entry.details[2] == "stack:"
+    assert entry.details[entry.details.len() - 1] == "id=0b"
+    assert entry.frames == [at("/srv/app/reports.go", 27), at("/srv/app/main.go", 9)]
+    assert one("time=x level=INFO+2 msg=ok").level is .Info
+}
+
+test "it reads json lines from each language" {
+    let rust = one("{\"time\":\"2026-11-26T01:34:45Z\",\"level\":\"warning\",\"message\":\"slow\",\"target\":\"app\",\"request\":{\"path\":\"/x\"},\"fields\":{\"n\":7}}")
+    assert rust.level is .Warning
+    assert rust.source == "app"
+    assert rust.details == ["request.path=/x", "fields.n=7"]
+    let php = one("{\"message\":\"hi\",\"context\":[],\"level\":200,\"level_name\":\"INFO\",\"channel\":\"local\",\"datetime\":\"2026-01-01T00:00:00Z\",\"extra\":[]}")
+    assert php.level is .Info
+    assert php.source == "local"
+    assert php.time == "2026-01-01T00:00:00Z"
+    assert php.details.is_empty()
+}
+
+test "a line split between chunks waits for its end" {
+    let log = Accumulator.new(10)
+    let _ = log.push("[2026-07-19 12:00:00] local.ERR")
+    assert log.entries.is_empty()
+    let _ = log.push("OR: Boom\r")
+    let _ = log.push("\n[2026-07-19 12:00:01] local.INFO: Two\r\n")
+    assert log.entries.len() == 2
+    assert log.entries[0].message == "Boom"
+    assert log.entries[1].message == "Two"
+}
+
+test "old entries are dropped and ids stay with their entry" {
+    let log = Accumulator.new(2)
+    for n in 0u64..4 { assert log.push("[2026-07-19 12:00:0$n] local.INFO: $n\n") == n }
+    assert log.entries.len() == 2
+    assert log.entries[0].id == 2
+    assert log.entries[1].id == 3
+    // A continuation opens nothing...
+    assert log.push("#0 /app/foo.php(12): bar()\n") == 4
+    assert log.entries[1].frames.len() == 1
+}
+
+test "frames need a source file" {
+    assert frame("no path here") is .None
+    assert frame("at 12:30 example.com:80") is .None
+    assert frame("in D:/app/Foo.php:7") == .Some(at("D:/app/Foo.php", 7))
+    assert frame("location=src/a.rs:1:2") == .Some(at("src/a.rs", 1))
+}
+
+test "text that is not a log is one entry" {
+    let entries = parse("é plain\nmore\n")
+    assert entries.len() == 1
+    assert entries[0].message == "é plain"
+    assert entries[0].details == ["more"]
+}
+
+test "a window covers the entries it was made from" {
+    let entries = parse("[2026-07-19 12:00:00] a.INFO: 1\n[2026-07-19 12:00:05] a.INFO: 2\n[2026-07-19 12:00:09] a.INFO: 3\n")
+    let window = window_of([entries[0].clone(), entries[1].clone()]) ?? TimeWindow { from: "", to: "" }
+    assert window.contains(entries[1])
+    assert !window.contains(entries[2])
+    assert window_of([]) is .None
+}

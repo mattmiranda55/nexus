@@ -1,0 +1,319 @@
+/// Turns log text into entries.
+///
+/// It recognises each line by its shape rather than by the project's language: Laravel for PHP
+/// writes Monolog's lines, Laravel for Rust `tracing`'s, Laravel for Go `slog`'s, and any of them
+/// can be set to JSON.
+namespace nexus.logs
+
+pub const NO_LIMIT: u64 = 4294967296
+
+/// Every entry in complete log text.
+pub fn parse(text: str) -> Vec<Entry> {
+    let log = Accumulator.new(NO_LIMIT)
+    let _ = log.push(text)
+    log.finish()
+    log.entries.clone()
+}
+
+/// Builds entries from text as it arrives, reading each line once.
+pub struct Accumulator {
+    /// Oldest first.
+    pub entries: Vec<Entry> = [],
+    /// What followed the last newline: not a whole line yet.
+    priv pending: str = "",
+    /// How many of the newest entries are kept.
+    priv limit: u64,
+    priv next_id: u64 = 0,
+}
+
+pub fn Accumulator.new(limit: u64) -> Accumulator { Accumulator { limit } }
+
+/// Returns the id that the first entry opened by `text` has, or would have.
+pub fn Accumulator.push(mut log: Accumulator, text: str) -> u64 {
+    let first = log.next_id
+    log.pending.push(text)
+    let whole = std.mem.take(mut log.pending)
+    let end = whole.rfind("\n") ?? {
+        log.pending = whole.clone()
+        return first
+    }
+    for line in nexus.cut(whole, 0, end).lines() { log.line(line) }
+    log.pending = nexus.cut(whole, end + 1, whole.len())
+    log.trim()
+    first
+}
+
+/// Reads a last line that never got its newline.
+pub fn Accumulator.finish(mut log: Accumulator) {
+    let line = std.mem.take(mut log.pending)
+    log.line(line.trim_bytes(|b| b == 13))
+    log.trim()
+}
+
+pub fn Accumulator.clear(mut log: Accumulator) {
+    log.entries.clear()
+    log.pending = ""
+}
+
+priv fn Accumulator.trim(mut log: Accumulator) {
+    if log.entries.len() > log.limit { log.entries.drop_front(log.entries.len() - log.limit) }
+}
+
+priv fn Accumulator.line(mut log: Accumulator, line: str) {
+    if line.trim().is_empty() { return }
+    if header(line.trim()) is .Some(entry) {
+        log.open(entry.clone())
+        return
+    }
+    let count = log.entries.len()
+    if count == 0 {
+        log.open(Entry { message: line.clone() })
+        return
+    }
+    if frame(line) is .Some(found) { log.entries[count - 1].frames.push(found.clone()) }
+    log.entries[count - 1].details.push(line.clone())
+}
+
+priv fn Accumulator.open(mut log: Accumulator, move entry: Entry) {
+    entry.id = log.next_id
+    log.next_id += 1
+    let frames: Vec<Frame> = []
+    collect_frames(mut frames, entry.message)
+    for text in entry.details { collect_frames(mut frames, text) }
+    entry.frames = frames
+    log.entries.push(entry)
+}
+
+priv fn collect_frames(mut frames: Vec<Frame>, text: str) {
+    for line in text.lines() {
+        if frame(line) is .Some(found) && !frames.contains(found) { frames.push(found.clone()) }
+    }
+}
+
+/// The source location a line names, in any of the shapes the three languages use:
+/// `/app/Foo.php(12)`, `/app/Foo.php:12`, `src/routes.rs:4:9` and `/app/foo.go:12 +0x1d`.
+///
+/// Known limit: a path with a space in it isn't recognised, because nothing marks where such a
+/// path starts.
+pub fn frame(text: str) -> Option<Frame> {
+    let at: u64 = 0
+    while at < text.len() {
+        let dot = text.find_byte_from(at, |b| b == 46) ?? return .None
+        at = dot + 1
+        let size: u64 = if text.matches_at(at, "php") { 3 } else if text.matches_at(at, "rs") || text.matches_at(at, "go") { 2 } else { continue }
+        let end = at + size
+        if end + 1 >= text.len() || !(text.byte(end) == 58 || text.byte(end) == 40) { continue }
+        if !nexus.is_digit(text.byte(end + 1)) || dot == 0 { continue }
+        let start = path_start(text, dot)
+        let last = if dot > 0 { text.byte(dot - 1) } else { 0 }
+        if start == dot || !(nexus.is_word(last) || last == 45 || last >= 128) { continue }
+        let line: u64 = 0
+        let digit = end + 1
+        while digit < text.len() && nexus.is_digit(text.byte(digit)) && line < 100000000 {
+            line = line * 10 + (text.byte(digit) - 48).to_u64()
+            digit += 1
+        }
+        return .Some(Frame { file: nexus.cut(text, start, end), line })
+    }
+    .None
+}
+
+/// Where the path that has a dot at `dot` starts.
+priv fn path_start(text: str, dot: u64) -> u64 {
+    let start = dot
+    while start > 0 && !ends_path(text.byte(start - 1)) { start -= 1 }
+    // `C:` in front of a separator is a drive, any other colon ends the path...
+    let rooted = start < dot && (text.byte(start) == 92 || text.byte(start) == 47)
+    if rooted && start > 1 && text.byte(start - 1) == 58 && nexus.is_letter(text.byte(start - 2)) { start - 2 } else { start }
+}
+
+/// Whitespace and `:()"'=,[]`.
+priv fn ends_path(b: u8) -> bool {
+    b <= 32 || b == 58 || b == 40 || b == 41 || b == 34 || b == 39 || b == 61 || b == 44 || b == 91 || b == 93
+}
+
+/// The entry a line starts, or `None` when it continues the one before.
+priv fn header(line: str) -> Option<Entry> {
+    if line.starts_with("{") { return json(line) }
+    if line.starts_with("[") { return monolog(line) }
+    if line.starts_with("time=") { return slog(line) }
+    if line.len() > 11 && nexus.is_digit(line.byte(0)) && line.byte(10) == 84 { return tracing(line) }
+    .None
+}
+
+/// `[2026-07-19 12:00:00] local.ERROR: Boom`
+priv fn monolog(line: str) -> Option<Entry> {
+    if line.len() < 3 || !nexus.is_digit(line.byte(1)) { return .None }
+    let close = line.find("]") ?? return .None
+    let rest = nexus.cut(line, close + 1, line.len())
+    let trimmed = rest.trim_start()
+    if trimmed.len() == rest.len() { return .None }
+    let (label, message) = nexus.halves(trimmed, ":")
+    let (first, second) = nexus.halves(label, ".")
+    let name = if second.is_empty() { first.clone() } else { second.clone() }
+    let source = if second.is_empty() { "" } else { first.clone() }
+    let odd = source.find_byte_from(0, |b| !(nexus.is_word(b) || b == 45))
+    if odd is .Some(_) || label.len() == trimmed.len() { return .None }
+    let level = level_named(name)?
+    .Some(Entry { time: nexus.cut(line, 1, close), level, source, message: message.trim_start() })
+}
+
+/// `2026-11-25T15:02:58.476885Z ERROR request{id=1}: app::errors: No such file`
+priv fn tracing(line: str) -> Option<Entry> {
+    let space = line.find(" ") ?? return .None
+    let rest = nexus.cut(line, space, line.len()).trim_start()
+    let word = rest.find(" ") ?? return .None
+    let name = nexus.cut(rest, 0, word)
+    let known: Vec<str> = ["TRACE", "DEBUG", "INFO", "WARN", "ERROR"]
+    if !known.contains(name) { return .None }
+    let parts = tracing_parts(nexus.cut(rest, word, rest.len()).trim_start())
+    let details: Vec<str> = if parts.spans.is_empty() { [] } else { [parts.spans.clone()] }
+    .Some(Entry {
+        time: nexus.cut(line, 0, space)
+        level: level_named(name)?
+        source: parts.target.clone()
+        message: parts.message.clone()
+        details
+    })
+}
+
+/// `time=2026-11-10T03:54:02.031Z level=ERROR msg="panic" method=GET`
+priv fn slog(line: str) -> Option<Entry> {
+    let (time, rest) = logfmt_value(nexus.cut(line, 5, line.len()))
+    if !rest.starts_with(" level=") { return .None }
+    let (label, after) = logfmt_value(nexus.cut(rest, 7, rest.len()))
+    if !after.starts_with(" msg=") { return .None }
+    // slog names a level between two of its own `INFO+2`...
+    let plain = label.find_byte_from(0, |b| b == 43 || b == 45) ?? label.len()
+    let (message, fields) = logfmt_value(nexus.cut(after, 5, after.len()))
+    .Some(Entry { time, level: level_named(nexus.cut(label, 0, plain))?, message, details: logfmt_fields(fields) })
+}
+
+@derive(Eq, Show)
+struct TracingParts { spans: str, target: str, message: str }
+
+/// Splits `request{id=1 route=/users/{user}}: app::users: Looking` into its spans, its target and
+/// its message.
+fn tracing_parts(text: str) -> TracingParts {
+    let start: u64 = 0
+    let spans: u64 = 0
+    let size = text.len()
+    let whole = TracingParts { spans: "", target: "", message: text.clone() }
+    loop {
+        let end = start
+        while end < size {
+            if text.matches_at(end, "::") { end += 2 } else if nexus.is_word(text.byte(end)) || text.byte(end) == 45 { end += 1 } else { break }
+        }
+        let before = nexus.cut(text, 0, spans).trim_bytes(|b| b == 58 || b == 32)
+        let rest = nexus.cut(text, start, size)
+        if end == start || end >= size { return TracingParts { spans: before, target: "", message: rest } }
+        if text.byte(end) == 123 {
+            end = closing_brace(text, end) ?? return whole
+            end += 1
+            if end >= size || text.byte(end) != 58 { return whole }
+        } else if text.matches_at(end, ": ") {
+            return TracingParts { spans: before, target: nexus.cut(text, start, end), message: nexus.cut(text, end + 2, size) }
+        } else if text.byte(end) != 58 {
+            return TracingParts { spans: before, target: "", message: rest }
+        }
+        end += 1
+        spans = end
+        start = if end < size && text.byte(end) == 32 { end + 1 } else { end }
+    }
+}
+
+/// Where the brace that closes the one at `from` is, ignoring any in quotes.
+priv fn closing_brace(text: str, from: u64) -> Option<u64> {
+    let depth: u64 = 0
+    let quoted = false
+    let at = from
+    while at < text.len() {
+        let b = text.byte(at)
+        if quoted && b == 92 {
+            at += 1
+        } else if b == 34 {
+            quoted = !quoted
+        } else if b == 123 && !quoted {
+            depth += 1
+        } else if b == 125 && !quoted {
+            depth -= 1
+            if depth == 0 { return .Some(at) }
+        }
+        at += 1
+    }
+    .None
+}
+
+/// The value at the start of `text`, unquoted, and what follows it.
+priv fn logfmt_value(text: str) -> (str, str) {
+    if text.starts_with("\"") {
+        let end: u64 = 1
+        while end < text.len() && text.byte(end) != 34 { end += if text.byte(end) == 92 { 2 } else { 1 } }
+        if end < text.len() {
+            let value = try std.json.decode<str>(nexus.cut(text, 0, end + 1))
+            if value is .Ok(read) { return (read.clone(), nexus.cut(text, end + 1, text.len())) }
+        }
+    }
+    let end = text.find(" ") ?? text.len()
+    (nexus.cut(text, 0, end), nexus.cut(text, end, text.len()))
+}
+
+/// The `key=value` pairs in `text`, with a value of several lines, such as a stack, on its own.
+priv fn logfmt_fields(text: str) -> Vec<str> {
+    let fields: Vec<str> = []
+    let left = text.trim_start()
+    loop {
+        let equals = left.find("=") ?? break
+        let (value, rest) = logfmt_value(nexus.cut(left, equals + 1, left.len()))
+        push_field(mut fields, nexus.cut(left, 0, equals), value)
+        left = rest.trim_start()
+    }
+    fields
+}
+
+priv fn push_field(mut fields: Vec<str>, key: str, value: str) {
+    let text = value.trim_end()
+    if text.contains("\n") {
+        fields.push("$key:")
+        for line in text.lines() { fields.push(line.clone()) }
+    } else {
+        fields.push("$key=$text")
+    }
+}
+
+priv fn json(line: str) -> Option<Entry> {
+    let root = (try std.json.decode<std.json.Value>(line)).ok()?
+    let .Object { keys, .. } = root else { return .None }
+    let used: Vec<str> = ["level"]
+    // Monolog's JSON has the level's number under `level` and its name under `level_name`...
+    let level = level_named(take(root, ["level_name", "level"], mut used)?)?
+    let message = take(root, ["message", "msg"], mut used)?
+    let time = take(root, ["time", "datetime"], mut used) ?? ""
+    let source = take(root, ["target", "channel"], mut used) ?? ""
+    let details: Vec<str> = []
+    for i in 0..keys.len() {
+        if !used.contains(keys[i]) && (try root.get(keys[i])).ok() is .Some(value) { json_field(mut details, keys[i], value) }
+    }
+    .Some(Entry { time, level, source, message, details })
+}
+
+/// The first of `names` that holds text, which then isn't shown among the details.
+priv fn take(root: std.json.Value, names: Vec<str>, mut used: Vec<str>) -> Option<str> {
+    for name in names {
+        let found = (try root.get(name)).ok()
+        if found is .Some(value) && value is .Str { value: text } {
+            used.push(name.clone())
+            return .Some(text.clone())
+        }
+    }
+    .None
+}
+
+priv fn json_field(mut details: Vec<str>, key: str, value: std.json.Value) {
+    match value {
+        .Object { keys, values } => for i in 0..keys.len() { json_field(mut details, "$key.${keys[i]}", values[i]) }
+        .List { items } => if items.len() > 0 { details.push("$key=${std.json.encode(value)}") }
+        .Str { value: text } => push_field(mut details, key, text)
+        _ => details.push("$key=${std.json.encode(value)}")
+    }
+}
